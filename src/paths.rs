@@ -16,6 +16,8 @@ pub struct AntigravityPaths {
     pub annotations_dir: PathBuf,
     pub conversations_dir: PathBuf,
     pub summaries_db: PathBuf,
+    pub hub_summaries_proto: PathBuf,
+    pub project_configs_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub global_instructions: PathBuf,
     pub config_root: PathBuf,
@@ -50,6 +52,8 @@ impl AntigravityPaths {
         let annotations_dir = antigravity_dir.join("annotations");
         let conversations_dir = antigravity_dir.join("conversations");
         let summaries_db = antigravity_dir.join("conversation_summaries.db");
+        let hub_summaries_proto = antigravity_dir.join("agyhub_summaries_proto.pb");
+        let project_configs_dir = gemini_dir.join("config").join("projects");
         let logs_dir = gemini_dir.join("logs");
         let global_instructions = gemini_dir.join("GEMINI.md");
 
@@ -61,6 +65,8 @@ impl AntigravityPaths {
             annotations_dir,
             conversations_dir,
             summaries_db,
+            hub_summaries_proto,
+            project_configs_dir,
             logs_dir,
             global_instructions,
             config_root,
@@ -104,6 +110,22 @@ impl AntigravityPaths {
             .map(|d| d.join("User").join("globalStorage").join("state.vscdb"))
             .filter(|f| f.is_file())
             .collect()
+    }
+
+    /// Find all `*.json` project registry files under `~/.gemini/config/projects/`.
+    pub fn project_config_files(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.project_configs_dir) else {
+            return files;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("json") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        files
     }
 
     /// Find all `*.log` files under `~/.gemini/logs/`.

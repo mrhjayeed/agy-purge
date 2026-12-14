@@ -15,6 +15,10 @@ struct TestEnv {
     acme_v2_dir: PathBuf,
     other_dir: PathBuf,
     db_path: PathBuf,
+    hub_proto: PathBuf,
+    proj_cfg_acme: PathBuf,
+    proj_cfg_other: PathBuf,
+    proj_cfg_multi: PathBuf,
     install_log: PathBuf,
     gemini_md: PathBuf,
     state_vscdb: PathBuf,
@@ -43,6 +47,7 @@ impl TestEnv {
             &agy.join("brain"),
             &agy.join("annotations"),
             &agy.join("conversations"),
+            &gemini.join("config/projects"),
             &gemini.join("logs"),
         ] {
             fs::create_dir_all(d).unwrap();
@@ -228,6 +233,46 @@ impl TestEnv {
         .unwrap();
         drop(conn);
 
+        // Mock `~/.gemini/antigravity/agyhub_summaries_proto.pb` with map entries for acme & other
+        let hub_proto = agy.join("agyhub_summaries_proto.pb");
+        let mut pb_bytes = Vec::new();
+        pb_bytes.extend_from_slice(&encode_pb_map_entry(
+            "uuid-acme-1",
+            format!("\x0a\x10{acme_str}\x12\x04acme").as_bytes(),
+        ));
+        pb_bytes.extend_from_slice(&encode_pb_map_entry(
+            "uuid-other-1",
+            format!("\x0a\x10{other_str}\x12\x05other").as_bytes(),
+        ));
+        fs::write(&hub_proto, &pb_bytes).unwrap();
+
+        // Mock `~/.gemini/config/projects/<uuid>.json`
+        let projects_cfg_dir = gemini.join("config/projects");
+        let proj_cfg_acme = projects_cfg_dir.join("proj-acme.json");
+        let proj_cfg_other = projects_cfg_dir.join("proj-other.json");
+        let proj_cfg_multi = projects_cfg_dir.join("proj-multi.json");
+        fs::write(
+            &proj_cfg_acme,
+            format!(
+                r#"{{"id":"proj-acme","name":"acme-prototype","projectResources":{{"resources":[{{"folderUri":"file://{acme_str}"}}]}}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &proj_cfg_other,
+            format!(
+                r#"{{"id":"proj-other","name":"other-project","projectResources":{{"resources":[{{"folderUri":"file://{other_str}"}}]}}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &proj_cfg_multi,
+            format!(
+                r#"{{"id":"proj-multi","name":"combined","projectResources":{{"resources":[{{"folderUri":"file://{acme_str}"}},{{"folderUri":"file://{other_str}"}}]}}}}"#
+            ),
+        )
+        .unwrap();
+
         // Mock `~/.gemini/logs/install.log`
         let install_log = gemini.join("logs").join("install.log");
         fs::write(
@@ -285,6 +330,10 @@ impl TestEnv {
             acme_v2_dir,
             other_dir,
             db_path,
+            hub_proto,
+            proj_cfg_acme,
+            proj_cfg_other,
+            proj_cfg_multi,
             install_log,
             gemini_md,
             state_vscdb,
@@ -435,7 +484,31 @@ fn test_full_purge_removes_target_and_preserves_siblings() {
     );
     assert_eq!(fs::read(&env.state_vscdb).unwrap(), state_vscdb_before);
 
-    // 7. Temporary SQLite backup was auto-removed after passing verification audit.
+    // 7. `agyhub_summaries_proto.pb` pruned `uuid-acme-1`, preserved `uuid-other-1`.
+    let pb_after = fs::read(&env.hub_proto).unwrap();
+    assert!(!pb_after
+        .windows(b"uuid-acme-1".len())
+        .any(|w| w == b"uuid-acme-1"));
+    assert!(pb_after
+        .windows(b"uuid-other-1".len())
+        .any(|w| w == b"uuid-other-1"));
+
+    // 8. Project registry configs: single-folder deleted, unrelated preserved, multi-folder trimmed.
+    assert!(!env.proj_cfg_acme.exists());
+    assert!(env.proj_cfg_other.is_file());
+    assert!(env.proj_cfg_multi.is_file());
+    let multi_json: Value =
+        serde_json::from_str(&fs::read_to_string(&env.proj_cfg_multi).unwrap()).unwrap();
+    let remaining_resources = multi_json["projectResources"]["resources"]
+        .as_array()
+        .unwrap();
+    assert_eq!(remaining_resources.len(), 1);
+    assert!(remaining_resources[0]["folderUri"]
+        .as_str()
+        .unwrap()
+        .contains("other-project"));
+
+    // 9. Temporary SQLite backup was auto-removed after passing verification audit.
     assert!(env.backup_files().is_empty());
 }
 
@@ -556,15 +629,62 @@ fn test_other_workspace_mentioning_target_path_is_never_purged() {
     .unwrap();
     drop(conn);
 
+    // Also include the target path inside `uuid-other-1`'s entry in `agyhub_summaries_proto.pb`.
+    let mut pb_bytes = Vec::new();
+    pb_bytes.extend_from_slice(&encode_pb_map_entry(
+        "uuid-acme-1",
+        format!("\x0a\x10{acme_str}\x12\x04acme").as_bytes(),
+    ));
+    pb_bytes.extend_from_slice(&encode_pb_map_entry(
+        "uuid-other-1",
+        format!("\x0a\x10{acme_str}\x12\x09mentioned").as_bytes(),
+    ));
+    fs::write(&env.hub_proto, &pb_bytes).unwrap();
+
     env.cmd()
         .args(["--yes", "--force", env.acme_dir.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicate::str::contains("PASS:"));
 
-    // `uuid-other-1` artifacts and DB/FTS rows MUST remain completely intact!
+    // `uuid-other-1` artifacts, DB/FTS rows, and hub proto entry MUST remain completely intact!
     assert!(agy.join("brain/uuid-other-1/transcript.jsonl").is_file());
     assert!(agy.join("conversations/uuid-other-1.pb").is_file());
     assert_eq!(env.count_rows("conversation_summaries"), 3);
     assert_eq!(env.count_rows("conversations_fts"), 3);
+    let pb_after = fs::read(&env.hub_proto).unwrap();
+    assert!(!pb_after
+        .windows(b"uuid-acme-1".len())
+        .any(|w| w == b"uuid-acme-1"));
+    assert!(pb_after
+        .windows(b"uuid-other-1".len())
+        .any(|w| w == b"uuid-other-1"));
+}
+
+fn encode_pb_map_entry(uuid: &str, value_payload: &[u8]) -> Vec<u8> {
+    fn write_varint(buf: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                buf.push(byte);
+                break;
+            } else {
+                buf.push(byte | 0x80);
+            }
+        }
+    }
+    let mut entry = Vec::new();
+    entry.push(0x0a);
+    write_varint(&mut entry, uuid.len() as u64);
+    entry.extend_from_slice(uuid.as_bytes());
+    entry.push(0x12);
+    write_varint(&mut entry, value_payload.len() as u64);
+    entry.extend_from_slice(value_payload);
+
+    let mut outer = Vec::new();
+    outer.push(0x0a);
+    write_varint(&mut outer, entry.len() as u64);
+    outer.extend_from_slice(&entry);
+    outer
 }

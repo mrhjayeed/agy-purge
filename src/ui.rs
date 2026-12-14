@@ -1,7 +1,7 @@
 use crate::audit::AuditReport;
 use crate::executor::ExecutionReport;
 use crate::process::RunningProcess;
-use crate::scanner::{DiscoveredProject, PurgePlan};
+use crate::scanner::{DiscoveredProject, ProjectConfigAction, PurgePlan};
 use anyhow::{bail, Result};
 use console::{style, Term};
 use dialoguer::{Confirm, FuzzySelect, Input};
@@ -46,8 +46,11 @@ pub fn print_project_list(projects: &[DiscoveredProject]) {
         println!("  {}  [{}]", style(&p.name).bold(), status,);
         println!("    Path:          {}", style(&p.path).dim());
         println!(
-            "    State:         {} conversation(s), {} workspaceStorage dir(s), {} log mention(s)",
-            p.conversation_count, p.workspace_storage_count, p.log_mentions
+            "    State:         {} conversation(s), {} project config(s), {} workspaceStorage dir(s), {} log mention(s)",
+            p.conversation_count,
+            p.project_config_count,
+            p.workspace_storage_count,
+            p.log_mentions
         );
     }
 }
@@ -204,6 +207,21 @@ pub fn print_purge_plan(plan: &PurgePlan, dry_run: bool) {
         plan.db_matches.matched_ids.len()
     );
     println!(
+        "    Hub summary cache:      {} entry(s) in agyhub_summaries_proto.pb",
+        plan.hub_proto_entries
+    );
+    println!(
+        "    Project registry:       {} config file(s) in ~/.gemini/config/projects/",
+        plan.project_configs.len()
+    );
+    for cfg in &plan.project_configs {
+        let mode = match cfg.action {
+            ProjectConfigAction::DeleteFile => "delete",
+            ProjectConfigAction::TrimResources => "trim workspace",
+        };
+        println!("      - {} ({mode})", style(cfg.path.display()).dim());
+    }
+    println!(
         "    Editor workspaceStorage: {} folder(s)",
         plan.workspace_storage_dirs.len()
     );
@@ -288,6 +306,14 @@ pub fn print_final_report(exec: &ExecutionReport, audit: &AuditReport) {
         exec.db_stats.parents_deleted,
         exec.db_stats.summaries_deleted,
         exec.db_stats.vacuumed
+    );
+    println!(
+        "  Hub cache pruned:       {} entry(s)",
+        exec.hub_proto_entries_removed
+    );
+    println!(
+        "  Project registry:       {} config file(s) cleaned",
+        exec.project_configs_cleaned
     );
     println!(
         "  Logs scrubbed:          {} line(s) across {} file(s)",

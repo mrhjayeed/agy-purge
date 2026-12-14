@@ -3,6 +3,7 @@ mod cli;
 mod executor;
 mod paths;
 mod process;
+mod proto;
 mod safety;
 mod scanner;
 mod sqlite;

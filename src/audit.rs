@@ -1,4 +1,5 @@
 use crate::paths::AntigravityPaths;
+use crate::proto;
 use crate::scanner::{
     collect_advisory_warnings, file_contains_target_bytes, AdvisoryWarning, PurgePlan,
 };
@@ -62,10 +63,10 @@ pub fn verify_purge(
                 }
             }
 
-            // Verify `conversation_summaries.db` semantically via SQLite queries below so
-            // preserved FTS rows belonging to *other* workspaces mentioning this path don't
-            // trigger false-positive byte-scan warnings.
-            if p == paths.summaries_db {
+            // Verify `conversation_summaries.db` and `agyhub_summaries_proto.pb` semantically
+            // below so preserved entries belonging to *other* workspaces mentioning this path
+            // don't trigger false-positive byte-scan warnings.
+            if p == paths.summaries_db || p == paths.hub_summaries_proto {
                 continue;
             }
 
@@ -95,6 +96,21 @@ pub fn verify_purge(
                 || post_db.parent_links_count > 0
             {
                 residual_files.push(paths.summaries_db.clone());
+            }
+        }
+    }
+
+    // 1c. Semantic verification of `agyhub_summaries_proto.pb`
+    if paths.hub_summaries_proto.is_file() {
+        if let Ok(remaining) = proto::count_matching_entries(
+            &paths.hub_summaries_proto,
+            &plan.all_uuids,
+            &plan.db_matches.other_workspace_ids,
+            &plan.target.path_str,
+            &plan.target.file_uri,
+        ) {
+            if remaining > 0 {
+                residual_files.push(paths.hub_summaries_proto.clone());
             }
         }
     }

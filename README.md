@@ -34,6 +34,8 @@ Deleting a project in the Google Antigravity UI unregisters the active workspace
 | **Annotations** | `~/.gemini/antigravity/annotations/<uuid>.pbtxt` | Deleted for all matched & orphan UUIDs |
 | **Conversation stores** | `~/.gemini/antigravity/conversations/<uuid>.{db,pb,db-wal,db-shm}` | Deleted for all matched & orphan UUIDs |
 | **SQLite index** | `~/.gemini/antigravity/conversation_summaries.db` | Transactional `DELETE` across `conversations_fts`, `conversation_parents`, and `conversation_summaries`, followed by `VACUUM` |
+| **Hub summary cache** | `~/.gemini/antigravity/agyhub_summaries_proto.pb` | Wire-level Protobuf pruning of matched conversation entries (other workspaces preserved bit-for-bit) |
+| **Project registry** | `~/.gemini/config/projects/<uuid>.json` | Matching project JSON deleted (or workspace entry trimmed atomically for multi-folder projects) |
 | **CLI logs** | `~/.gemini/logs/*.log` | Matching lines scrubbed atomically |
 | **Editor workspace storage** | `~/.config/Antigravity*/User/workspaceStorage/<hash>/` | Matching hash folders deleted (matched via `workspace.json`) |
 | **Global instructions** | `~/.gemini/GEMINI.md` | **Never auto-edited** — line numbers reported as advisory warnings |

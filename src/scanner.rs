@@ -1,4 +1,5 @@
 use crate::paths::{lexical_clean, AntigravityPaths};
+use crate::proto;
 use crate::safety::{
     check_git_status, contains_bytes_path_boundary, contains_path_boundary,
     file_uri_to_path_string, path_to_file_uri, validate_deletable_dir, workspace_uri_matches,
@@ -20,6 +21,7 @@ pub struct DiscoveredProject {
     pub path: String,
     pub dir_exists: bool,
     pub conversation_count: usize,
+    pub project_config_count: usize,
     pub workspace_storage_count: usize,
     pub log_mentions: usize,
 }
@@ -56,6 +58,19 @@ pub struct DirRemovalPlan {
     pub git_info: Option<GitSafetyInfo>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ProjectConfigAction {
+    DeleteFile,
+    TrimResources,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectConfigPlan {
+    pub path: PathBuf,
+    pub project_id: Option<String>,
+    pub action: ProjectConfigAction,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PurgePlan {
     pub target: TargetSpec,
@@ -65,6 +80,8 @@ pub struct PurgePlan {
     pub brain_dirs: Vec<PathBuf>,
     pub annotation_files: Vec<PathBuf>,
     pub conversation_files: Vec<PathBuf>,
+    pub hub_proto_entries: usize,
+    pub project_configs: Vec<ProjectConfigPlan>,
     pub workspace_storage_dirs: Vec<PathBuf>,
     pub log_scrubs: Vec<LogScrubPlan>,
     pub project_dir: DirRemovalPlan,
@@ -80,6 +97,8 @@ impl PurgePlan {
             && self.brain_dirs.is_empty()
             && self.annotation_files.is_empty()
             && self.conversation_files.is_empty()
+            && self.hub_proto_entries == 0
+            && self.project_configs.is_empty()
             && self.workspace_storage_dirs.is_empty()
             && self.log_scrubs.is_empty()
             && !(self.project_dir.exists && self.project_dir.will_delete)
@@ -95,6 +114,14 @@ pub fn discover_projects(paths: &AntigravityPaths) -> Result<Vec<DiscoveredProje
     for ws in sqlite::discover_workspaces(&paths.summaries_db)? {
         let entry = ensure_project_entry(&mut map, &ws.path);
         entry.conversation_count += ws.conversation_count;
+    }
+
+    // 1b. From `~/.gemini/config/projects/*.json`
+    for cfg_path in paths.project_config_files() {
+        for folder_path in read_project_config_paths(&cfg_path) {
+            let item = ensure_project_entry(&mut map, &folder_path);
+            item.project_config_count += 1;
+        }
     }
 
     // 2. From `~/.config/Antigravity*/User/workspaceStorage/*/workspace.json`
@@ -154,6 +181,7 @@ fn ensure_project_entry<'a>(
             path: cleaned.clone(),
             dir_exists: p.is_dir(),
             conversation_count: 0,
+            project_config_count: 0,
             workspace_storage_count: 0,
             log_mentions: 0,
         }
@@ -361,6 +389,29 @@ pub fn build_purge_plan(
         }
     }
 
+    // 3b. Count matching entries in `~/.gemini/antigravity/agyhub_summaries_proto.pb`
+    let hub_proto_entries = proto::count_matching_entries(
+        &paths.hub_summaries_proto,
+        &all_uuids,
+        &db_matches.other_workspace_ids,
+        &target.path_str,
+        &target.file_uri,
+    )
+    .unwrap_or(0);
+
+    // 3c. Match `~/.gemini/config/projects/*.json`
+    let mut project_configs = Vec::new();
+    for cfg_path in paths.project_config_files() {
+        if let Some(cfg_plan) =
+            inspect_project_config(&cfg_path, &target.path_str, &target.file_uri)
+        {
+            if cfg_plan.action == ProjectConfigAction::DeleteFile {
+                total_artifact_bytes += fs::metadata(&cfg_path).map(|m| m.len()).unwrap_or(0);
+            }
+            project_configs.push(cfg_plan);
+        }
+    }
+
     // 4. Match `~/.config/Antigravity*/User/workspaceStorage/<hash>/`
     let mut workspace_storage_dirs = Vec::new();
     for ws_root in paths.workspace_storage_dirs() {
@@ -425,6 +476,8 @@ pub fn build_purge_plan(
         brain_dirs,
         annotation_files,
         conversation_files,
+        hub_proto_entries,
+        project_configs,
         workspace_storage_dirs,
         log_scrubs,
         project_dir,
@@ -547,6 +600,78 @@ pub fn read_workspace_json_path(ws_json: &Path) -> Option<String> {
         .and_then(|v| v.as_str())
         .or_else(|| val.get("workspace").and_then(|v| v.as_str()))?;
     Some(file_uri_to_path_string(uri).unwrap_or_else(|| uri.to_string()))
+}
+
+/// Extract all folder/workspace paths from `~/.gemini/config/projects/<uuid>.json`.
+pub fn read_project_config_paths(cfg_json: &Path) -> Vec<String> {
+    let Ok(content) = fs::read_to_string(cfg_json) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&content) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(resources) = val
+        .get("projectResources")
+        .and_then(|pr| pr.get("resources"))
+        .and_then(|r| r.as_array())
+    {
+        for item in resources {
+            if let Some(uri) = resource_uri(item) {
+                out.push(file_uri_to_path_string(uri).unwrap_or_else(|| uri.to_string()));
+            }
+        }
+    }
+    out
+}
+
+pub fn resource_uri(item: &Value) -> Option<&str> {
+    item.get("folderUri")
+        .and_then(|v| v.as_str())
+        .or_else(|| item.get("workspaceUri").and_then(|v| v.as_str()))
+        .or_else(|| item.get("uri").and_then(|v| v.as_str()))
+}
+
+fn inspect_project_config(
+    cfg_json: &Path,
+    target_path: &str,
+    target_uri: &str,
+) -> Option<ProjectConfigPlan> {
+    let content = fs::read_to_string(cfg_json).ok()?;
+    let val: Value = serde_json::from_str(&content).ok()?;
+    let project_id = val.get("id").and_then(|v| v.as_str()).map(str::to_string);
+
+    let resources = val
+        .get("projectResources")
+        .and_then(|pr| pr.get("resources"))
+        .and_then(|r| r.as_array())?;
+
+    let mut matched_count = 0usize;
+    let mut total_count = 0usize;
+    for item in resources {
+        if let Some(uri) = resource_uri(item) {
+            total_count += 1;
+            if workspace_uri_matches(uri, target_path, target_uri) {
+                matched_count += 1;
+            }
+        }
+    }
+
+    if matched_count == 0 {
+        return None;
+    }
+
+    let action = if matched_count >= total_count {
+        ProjectConfigAction::DeleteFile
+    } else {
+        ProjectConfigAction::TrimResources
+    };
+
+    Some(ProjectConfigPlan {
+        path: cfg_json.to_path_buf(),
+        project_id,
+        action,
+    })
 }
 
 fn extract_add_dir_paths(line: &str) -> Vec<String> {

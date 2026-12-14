@@ -1,9 +1,12 @@
 use crate::paths::AntigravityPaths;
-use crate::scanner::{line_matches_target, PurgePlan};
+use crate::proto;
+use crate::safety::workspace_uri_matches;
+use crate::scanner::{line_matches_target, resource_uri, ProjectConfigAction, PurgePlan};
 use crate::sqlite::{self, DbPurgeStats};
 use anyhow::{Context, Result};
 use chrono::Local;
 use serde::Serialize;
+use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +18,8 @@ pub struct ExecutionReport {
     pub annotation_files_removed: usize,
     pub conversation_files_removed: usize,
     pub db_stats: DbPurgeStats,
+    pub hub_proto_entries_removed: usize,
+    pub project_configs_cleaned: usize,
     pub logs_scrubbed: usize,
     pub log_lines_removed: usize,
     pub workspace_storage_removed: usize,
@@ -39,6 +44,8 @@ pub fn execute_plan(
         annotation_files_removed: 0,
         conversation_files_removed: 0,
         db_stats: DbPurgeStats::default(),
+        hub_proto_entries_removed: 0,
+        project_configs_cleaned: 0,
         logs_scrubbed: 0,
         log_lines_removed: 0,
         workspace_storage_removed: 0,
@@ -126,6 +133,24 @@ pub fn execute_plan(
         }
     }
 
+    // Step 3b: Surgically prune matching entries from `agyhub_summaries_proto.pb`.
+    if plan.hub_proto_entries > 0 {
+        let removed = proto::prune_entries(
+            &paths.hub_summaries_proto,
+            &plan.all_uuids,
+            &plan.db_matches.other_workspace_ids,
+            &plan.target.path_str,
+            &plan.target.file_uri,
+        )?;
+        report.hub_proto_entries_removed = removed;
+        if verbose && removed > 0 {
+            eprintln!(
+                "[verbose] Pruned {removed} entry(s) from {}",
+                paths.hub_summaries_proto.display()
+            );
+        }
+    }
+
     // Step 4: Atomically scrub matching lines from `~/.gemini/logs/*.log`.
     for scrub in &plan.log_scrubs {
         let removed = scrub_log_file(&scrub.path, plan)?;
@@ -150,6 +175,34 @@ pub fn execute_plan(
             report.workspace_storage_removed += 1;
             if verbose {
                 eprintln!("[verbose] Removed {}", ws_dir.display());
+            }
+        }
+    }
+
+    // Step 5b: Remove or trim matching `~/.gemini/config/projects/<uuid>.json` files.
+    for cfg in &plan.project_configs {
+        if !cfg.path.exists() {
+            continue;
+        }
+        match cfg.action {
+            ProjectConfigAction::DeleteFile => {
+                fs::remove_file(&cfg.path).with_context(|| {
+                    format!("Failed to remove project config {}", cfg.path.display())
+                })?;
+                report.project_configs_cleaned += 1;
+                if verbose {
+                    eprintln!("[verbose] Removed {}", cfg.path.display());
+                }
+            }
+            ProjectConfigAction::TrimResources => {
+                trim_project_config(&cfg.path, &plan.target.path_str, &plan.target.file_uri)?;
+                report.project_configs_cleaned += 1;
+                if verbose {
+                    eprintln!(
+                        "[verbose] Trimmed workspace entry from {}",
+                        cfg.path.display()
+                    );
+                }
             }
         }
     }
@@ -216,4 +269,47 @@ fn scrub_log_file(log_path: &Path, plan: &PurgePlan) -> Result<usize> {
     })?;
 
     Ok(removed)
+}
+
+fn trim_project_config(cfg_path: &Path, target_path: &str, target_uri: &str) -> Result<()> {
+    let orig_meta = fs::metadata(cfg_path)?;
+    let content = fs::read_to_string(cfg_path)
+        .with_context(|| format!("Failed to read {}", cfg_path.display()))?;
+    let mut val: Value = serde_json::from_str(&content)
+        .with_context(|| format!("Failed to parse JSON in {}", cfg_path.display()))?;
+
+    if let Some(resources) = val
+        .get_mut("projectResources")
+        .and_then(|pr| pr.get_mut("resources"))
+        .and_then(|r| r.as_array_mut())
+    {
+        resources.retain(|item| {
+            resource_uri(item)
+                .map(|u| !workspace_uri_matches(u, target_path, target_uri))
+                .unwrap_or(true)
+        });
+    }
+
+    let tmp_name = format!(
+        ".{}.agy-purge.tmp.{}",
+        cfg_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("project.json"),
+        std::process::id()
+    );
+    let tmp_path = cfg_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join(tmp_name);
+
+    let serialized = serde_json::to_string_pretty(&val)?;
+    fs::write(&tmp_path, serialized)
+        .with_context(|| format!("Failed to write temp config {}", tmp_path.display()))?;
+    let _ = fs::set_permissions(&tmp_path, orig_meta.permissions());
+    fs::rename(&tmp_path, cfg_path).with_context(|| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Failed to replace {}", cfg_path.display())
+    })?;
+    Ok(())
 }
