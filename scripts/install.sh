@@ -32,9 +32,21 @@ fi
 
 VERSION="${AGY_PURGE_VERSION:-}"
 if [ -z "$VERSION" ]; then
-  VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
+  # Resolve latest tag via GitHub web redirect (avoids api.github.com 60 req/hr IP rate limits).
+  LATEST_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+  case "$LATEST_URL" in
+    */releases/tag/*)
+      VERSION="${LATEST_URL##*/}"
+      ;;
+  esac
+fi
+
+if [ -z "$VERSION" ]; then
+  # Fallback to GitHub REST API if the web redirect could not be resolved.
+  VERSION="$(curl -fsSL -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null \
     | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-    | head -n 1)"
+    | head -n 1 || true)"
 fi
 
 if [ -z "$VERSION" ]; then
