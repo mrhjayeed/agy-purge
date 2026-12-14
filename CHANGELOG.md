@@ -5,6 +5,18 @@ All notable changes to `agy-purge` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-15
+
+### Fixed
+- **Symlinked `$HOME` protection**: `validate_deletable_dir` now compares both lexical and canonicalized paths for `$HOME`, `~/.gemini`, `~/.config`, and system directories (including `/var/home`), closing a bypass on immutable Linux distros (e.g. Fedora Atomic/Silverblue).
+- **Cross-workspace subagent isolation**: `other_workspace_ids` now propagates transitively through `conversation_parents` and `parent_conversation_id` so subagents spawned by other workspaces (with empty `workspace_uris`) are never swept as orphans or matched by `--keyword`.
+- **Orphan UUID SQLite feedback pass**: Disk-discovered orphan UUIDs are now fed back into SQLite matching so leftover `conversations_fts` chunks, `conversation_parents` links, and child subagent artifacts from partially UI-deleted conversations are also purged.
+- **64 KiB chunk-boundary false positive**: `file_contains_target_bytes` now defers end-of-chunk boundary checks until lookahead bytes or true EOF, preventing prefix collisions (e.g. `acme-prototype-v2`) split across a 64 KiB read boundary.
+- **Cross-workspace `--keyword` log scrubbing**: `--keyword` no longer scrubs `--add-dir=` log lines explicitly pointing solely to other workspaces, and `--add-dir=` parsing now strips trailing JSON delimiters.
+- **UTF-8 char-boundary safety**: Eliminated multi-byte UTF-8 slice panics in process cmdline truncation and Unicode project-name boundary scanning.
+- **Empty/whitespace `--keyword` handling**: Blank `-k ""` / `-k "   "` flags are trimmed and ignored instead of matching every line in `GEMINI.md` and logs.
+- **Backup uniqueness & installer checksum hardening**: Added millisecond + PID suffixes to SQLite backups and hardened POSIX `sh` `SHA256SUMS` verification in `scripts/install.sh`.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added
