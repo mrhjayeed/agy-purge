@@ -1,0 +1,570 @@
+use assert_cmd::Command;
+use predicates::prelude::*;
+use rusqlite::Connection;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+struct TestEnv {
+    _root: TempDir,
+    home: PathBuf,
+    gemini: PathBuf,
+    config: PathBuf,
+    acme_dir: PathBuf,
+    acme_v2_dir: PathBuf,
+    other_dir: PathBuf,
+    db_path: PathBuf,
+    install_log: PathBuf,
+    gemini_md: PathBuf,
+    state_vscdb: PathBuf,
+    ws_acme: PathBuf,
+    ws_acme_v2: PathBuf,
+    ws_other: PathBuf,
+}
+
+impl TestEnv {
+    fn setup() -> Self {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let gemini = home.join(".gemini");
+        let agy = gemini.join("antigravity");
+        let config = home.join(".config");
+        let projects = home.join("projects");
+
+        let acme_dir = projects.join("acme-prototype");
+        let acme_v2_dir = projects.join("acme-prototype-v2");
+        let other_dir = projects.join("other-project");
+
+        for d in [
+            &acme_dir,
+            &acme_v2_dir,
+            &other_dir,
+            &agy.join("brain"),
+            &agy.join("annotations"),
+            &agy.join("conversations"),
+            &gemini.join("logs"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Populate realistic files inside project directories
+        fs::write(acme_dir.join("README.md"), "# Acme Prototype\n").unwrap();
+        fs::write(acme_v2_dir.join("README.md"), "# Acme V2\n").unwrap();
+        fs::write(other_dir.join("README.md"), "# Other Project\n").unwrap();
+
+        // Create per-conversation artifacts for:
+        // - uuid-acme-1 (primary)
+        // - uuid-acme-child (subagent linked via conversation_parents, no workspace_uris of its own)
+        // - uuid-acme-orphan (only on disk in .pb binary file, missing from SQLite!)
+        // - uuid-acme-keyword (only matched when `-k Acme` is passed; workspace_uris empty)
+        // - uuid-acme-v2 (sibling with prefix collision — MUST survive!)
+        // - uuid-other-1 (unrelated project — MUST survive!)
+        let create_artifacts = |uuid: &str, payload: &[u8]| {
+            let brain = agy.join("brain").join(uuid);
+            fs::create_dir_all(&brain).unwrap();
+            fs::write(brain.join("task.md"), payload).unwrap();
+            fs::write(
+                agy.join("annotations").join(format!("{uuid}.pbtxt")),
+                payload,
+            )
+            .unwrap();
+            fs::write(
+                agy.join("conversations").join(format!("{uuid}.pb")),
+                payload,
+            )
+            .unwrap();
+            fs::write(
+                agy.join("conversations").join(format!("{uuid}.db")),
+                payload,
+            )
+            .unwrap();
+        };
+
+        let acme_str = acme_dir.to_string_lossy().to_string();
+        let acme_v2_str = acme_v2_dir.to_string_lossy().to_string();
+        let other_str = other_dir.to_string_lossy().to_string();
+
+        create_artifacts(
+            "uuid-acme-1",
+            format!("\x0a\x10{acme_str}\x12\x05hello").as_bytes(),
+        );
+        create_artifacts("uuid-acme-child", b"subagent output without path");
+        create_artifacts(
+            "uuid-acme-orphan",
+            format!("\x0a\x21{acme_str}\x12\x06orphan").as_bytes(),
+        );
+        create_artifacts("uuid-acme-keyword", b"brand discussion about Acme launch");
+        create_artifacts(
+            "uuid-acme-v2",
+            format!("\x0a\x24{acme_v2_str}\x12\x02v2").as_bytes(),
+        );
+        create_artifacts(
+            "uuid-other-1",
+            format!("\x0a\x20{other_str}\x12\x05other").as_bytes(),
+        );
+
+        // Create realistic SQLite `conversation_summaries.db` with FTS5 and conversation_parents
+        let db_path = agy.join("conversation_summaries.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                workspace_uris TEXT
+            );
+            CREATE VIRTUAL TABLE conversations_fts USING fts5(
+                workspace,
+                project,
+                user_body,
+                agent_body
+            );
+            CREATE TABLE conversation_parents (
+                conversation_id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL
+            );
+            ",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (
+                "uuid-acme-1",
+                "Acme Project Execution Plan",
+                format!("Working in {acme_str}"),
+                format!("[\"file://{acme_str}\"]"),
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (
+                "uuid-acme-child",
+                "Subagent Research",
+                "Researching design tokens",
+                "",
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (
+                "uuid-acme-keyword",
+                "Acme Branding Brainstorm",
+                "Logo ideas before repo existed",
+                "",
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (
+                "uuid-acme-v2",
+                "V2 Architecture",
+                format!("Working in {acme_v2_str}"),
+                format!("[\"file://{acme_v2_str}\"]"),
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+            (
+                "uuid-other-1",
+                "Other Backend",
+                format!("Working in {other_str}"),
+                format!("[\"file://{other_str}\"]"),
+            ),
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO conversation_parents VALUES (?1, ?2)",
+            ("uuid-acme-child", "uuid-acme-1"),
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO conversations_fts (workspace, project, user_body, agent_body) VALUES (?1, ?2, ?3, ?4)",
+            (
+                format!("file://{acme_str}"),
+                "acme-prototype",
+                format!("Inspect {acme_str}/src"),
+                "Done",
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations_fts (workspace, project, user_body, agent_body) VALUES (?1, ?2, ?3, ?4)",
+            (
+                "",
+                "",
+                "Brainstorm Acme pitch deck",
+                "Here are some ideas",
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations_fts (workspace, project, user_body, agent_body) VALUES (?1, ?2, ?3, ?4)",
+            (
+                format!("file://{acme_v2_str}"),
+                "acme-prototype-v2",
+                format!("Build {acme_v2_str}"),
+                "Ready",
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations_fts (workspace, project, user_body, agent_body) VALUES (?1, ?2, ?3, ?4)",
+            (
+                format!("file://{other_str}"),
+                "other-project",
+                "Train model",
+                "Complete",
+            ),
+        )
+        .unwrap();
+        drop(conn);
+
+        // Mock `~/.gemini/logs/install.log`
+        let install_log = gemini.join("logs").join("install.log");
+        fs::write(
+            &install_log,
+            format!(
+                "2026-12-01 agy --add-dir={acme_str}\n\
+                 2026-12-02 agy --add-dir={acme_v2_str}\n\
+                 2026-12-03 agy --add-dir={other_str}\n"
+            ),
+        )
+        .unwrap();
+
+        // Mock `~/.gemini/GEMINI.md` (advisory only — MUST NOT be modified!)
+        let gemini_md = gemini.join("GEMINI.md");
+        fs::write(
+            &gemini_md,
+            format!("# Global Rules\nRemember design choices from {acme_str}\n"),
+        )
+        .unwrap();
+
+        // Mock `~/.config/Antigravity/User/workspaceStorage/<hash>/workspace.json`
+        let ws_root = config.join("Antigravity/User/workspaceStorage");
+        let ws_acme = ws_root.join("hash-acme");
+        let ws_acme_v2 = ws_root.join("hash-acme-v2");
+        let ws_other = ws_root.join("hash-other");
+        for (dir, target) in [
+            (&ws_acme, &acme_str),
+            (&ws_acme_v2, &acme_v2_str),
+            (&ws_other, &other_str),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(
+                dir.join("workspace.json"),
+                format!("{{\"folder\": \"file://{target}\"}}"),
+            )
+            .unwrap();
+        }
+
+        // Mock `~/.config/Antigravity/User/globalStorage/state.vscdb` (advisory only)
+        let global_storage = config.join("Antigravity/User/globalStorage");
+        fs::create_dir_all(&global_storage).unwrap();
+        let state_vscdb = global_storage.join("state.vscdb");
+        fs::write(
+            &state_vscdb,
+            format!("recent: file://{acme_str} and file://{other_str}"),
+        )
+        .unwrap();
+
+        Self {
+            _root: root,
+            home,
+            gemini,
+            config,
+            acme_dir,
+            acme_v2_dir,
+            other_dir,
+            db_path,
+            install_log,
+            gemini_md,
+            state_vscdb,
+            ws_acme,
+            ws_acme_v2,
+            ws_other,
+        }
+    }
+
+    fn cmd(&self) -> Command {
+        let mut cmd = Command::cargo_bin("agy-purge").unwrap();
+        cmd.env("AGY_PURGE_HOME", &self.home)
+            .env("AGY_PURGE_GEMINI_DIR", &self.gemini)
+            .env("AGY_PURGE_CONFIG_DIR", &self.config)
+            .env("NO_COLOR", "1");
+        cmd
+    }
+
+    fn count_rows(&self, table: &str) -> i64 {
+        let conn = Connection::open(&self.db_path).unwrap();
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn backup_files(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.gemini.join("antigravity"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.contains(".db.bak"))
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn test_list_discovers_projects() {
+    let env = TestEnv::setup();
+    let assert = env.cmd().args(["list", "--json"]).assert().success();
+    let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
+    let parsed: Vec<Value> = serde_json::from_str(&stdout).unwrap();
+
+    let names: Vec<&str> = parsed
+        .iter()
+        .filter_map(|v| v.get("name").and_then(|n| n.as_str()))
+        .collect();
+    assert!(names.contains(&"acme-prototype"));
+    assert!(names.contains(&"acme-prototype-v2"));
+    assert!(names.contains(&"other-project"));
+}
+
+#[test]
+fn test_dry_run_makes_no_changes() {
+    let env = TestEnv::setup();
+    env.cmd()
+        .args(["--dry-run", env.acme_dir.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("DRY RUN"))
+        .stdout(predicate::str::contains("uuid-acme-1"))
+        .stdout(predicate::str::contains("uuid-acme-child"))
+        .stdout(predicate::str::contains("uuid-acme-orphan"));
+
+    // Everything must still exist untouched.
+    assert!(env.acme_dir.is_dir());
+    assert!(env.ws_acme.is_dir());
+    assert_eq!(env.count_rows("conversation_summaries"), 5);
+    assert_eq!(env.count_rows("conversations_fts"), 4);
+    assert_eq!(env.count_rows("conversation_parents"), 1);
+    assert!(env.backup_files().is_empty());
+}
+
+#[test]
+fn test_full_purge_removes_target_and_preserves_siblings() {
+    let env = TestEnv::setup();
+    let gemini_md_before = fs::read_to_string(&env.gemini_md).unwrap();
+    let state_vscdb_before = fs::read(&env.state_vscdb).unwrap();
+
+    env.cmd()
+        .args(["--yes", "--force", "acme-prototype"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Purge Complete"))
+        .stdout(predicate::str::contains("PASS:"))
+        .stdout(predicate::str::contains("GEMINI.md"))
+        .stdout(predicate::str::contains("state.vscdb"));
+
+    // 1. Project directory removed; siblings preserved.
+    assert!(!env.acme_dir.exists());
+    assert!(env.acme_v2_dir.is_dir());
+    assert!(env.other_dir.is_dir());
+
+    // 2. Per-conversation artifacts removed for primary, subagent child, and orphan;
+    //    siblings & keyword-only conversation untouched.
+    let agy = env.gemini.join("antigravity");
+    for gone in ["uuid-acme-1", "uuid-acme-child", "uuid-acme-orphan"] {
+        assert!(!agy.join("brain").join(gone).exists());
+        assert!(!agy
+            .join("annotations")
+            .join(format!("{gone}.pbtxt"))
+            .exists());
+        assert!(!agy
+            .join("conversations")
+            .join(format!("{gone}.pb"))
+            .exists());
+        assert!(!agy
+            .join("conversations")
+            .join(format!("{gone}.db"))
+            .exists());
+    }
+    for kept in ["uuid-acme-v2", "uuid-other-1", "uuid-acme-keyword"] {
+        assert!(agy.join("brain").join(kept).is_dir());
+        assert!(agy
+            .join("annotations")
+            .join(format!("{kept}.pbtxt"))
+            .is_file());
+        assert!(agy
+            .join("conversations")
+            .join(format!("{kept}.pb"))
+            .is_file());
+    }
+
+    // 3. SQLite rows: 2 removed (uuid-acme-1, uuid-acme-child), 3 remain;
+    //    1 parent link removed; 1 FTS row removed, 3 remain.
+    assert_eq!(env.count_rows("conversation_summaries"), 3);
+    assert_eq!(env.count_rows("conversation_parents"), 0);
+    assert_eq!(env.count_rows("conversations_fts"), 3);
+
+    // 4. `workspaceStorage`: acme removed; acme-v2 and other preserved.
+    assert!(!env.ws_acme.exists());
+    assert!(env.ws_acme_v2.is_dir());
+    assert!(env.ws_other.is_dir());
+
+    // 5. `install.log`: acme line scrubbed; sibling lines preserved.
+    let log_after = fs::read_to_string(&env.install_log).unwrap();
+    assert!(!log_after.contains(&format!("--add-dir={}\n", env.acme_dir.display())));
+    assert!(log_after.contains("acme-prototype-v2"));
+    assert!(log_after.contains("other-project"));
+
+    // 6. Advisory-only files MUST NOT have been modified.
+    assert_eq!(
+        fs::read_to_string(&env.gemini_md).unwrap(),
+        gemini_md_before
+    );
+    assert_eq!(fs::read(&env.state_vscdb).unwrap(), state_vscdb_before);
+
+    // 7. Temporary SQLite backup was auto-removed after passing verification audit.
+    assert!(env.backup_files().is_empty());
+}
+
+#[test]
+fn test_keep_dir_preserves_project_folder() {
+    let env = TestEnv::setup();
+    env.cmd()
+        .args([
+            "--yes",
+            "--force",
+            "--keep-dir",
+            env.acme_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    assert!(env.acme_dir.is_dir());
+    assert!(env.acme_dir.join("README.md").is_file());
+    assert!(!env.ws_acme.exists());
+    assert_eq!(env.count_rows("conversation_summaries"), 3);
+}
+
+#[test]
+fn test_keyword_flag_matches_title_only_conversations() {
+    let env = TestEnv::setup();
+    env.cmd()
+        .args([
+            "--yes",
+            "--force",
+            "-k",
+            "Acme",
+            env.acme_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    // Now `uuid-acme-keyword` and its FTS row should ALSO be purged!
+    let agy = env.gemini.join("antigravity");
+    assert!(!agy.join("brain").join("uuid-acme-keyword").exists());
+    assert_eq!(env.count_rows("conversation_summaries"), 2);
+    assert_eq!(env.count_rows("conversations_fts"), 2);
+
+    // Sibling projects still intact.
+    assert!(env.acme_v2_dir.is_dir());
+    assert!(env.other_dir.is_dir());
+}
+
+#[test]
+fn test_keep_backup_retains_db_backup() {
+    let env = TestEnv::setup();
+    env.cmd()
+        .args([
+            "--yes",
+            "--force",
+            "--keep-backup",
+            env.acme_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("SQLite backup retained"));
+
+    let backups = env.backup_files();
+    assert_eq!(backups.len(), 1);
+    // Verify the retained backup is a valid SQLite DB with all original 5 rows!
+    let conn = Connection::open(&backups[0]).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM conversation_summaries", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 5);
+}
+
+#[test]
+fn test_safety_refuses_home_and_root() {
+    let env = TestEnv::setup();
+
+    env.cmd()
+        .args(["--yes", "--force", env.home.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Refusing to delete"));
+
+    env.cmd()
+        .args(["--yes", "--force", "/"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Refusing to delete"));
+
+    env.cmd()
+        .args(["--yes", "--force", env.gemini.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Refusing to delete"));
+
+    assert!(Path::new(&env.home).is_dir());
+    assert!(Path::new(&env.gemini).is_dir());
+}
+
+#[test]
+fn test_other_workspace_mentioning_target_path_is_never_purged() {
+    let env = TestEnv::setup();
+    let agy = env.gemini.join("antigravity");
+
+    // Simulate another workspace (`other-project`) whose conversation transcript and FTS
+    // body happen to mention the full path of `acme-prototype`.
+    let acme_str = env.acme_dir.to_string_lossy().to_string();
+    fs::write(
+        agy.join("brain/uuid-other-1/transcript.jsonl"),
+        format!("Compared layout with {acme_str} earlier\n"),
+    )
+    .unwrap();
+    let conn = Connection::open(&env.db_path).unwrap();
+    conn.execute(
+        "UPDATE conversations_fts SET user_body = ?1 WHERE project = 'other-project'",
+        [format!("Compare against {acme_str} notes")],
+    )
+    .unwrap();
+    drop(conn);
+
+    env.cmd()
+        .args(["--yes", "--force", env.acme_dir.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PASS:"));
+
+    // `uuid-other-1` artifacts and DB/FTS rows MUST remain completely intact!
+    assert!(agy.join("brain/uuid-other-1/transcript.jsonl").is_file());
+    assert!(agy.join("conversations/uuid-other-1.pb").is_file());
+    assert_eq!(env.count_rows("conversation_summaries"), 3);
+    assert_eq!(env.count_rows("conversations_fts"), 3);
+}
