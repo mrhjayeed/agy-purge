@@ -1,7 +1,7 @@
 use crate::paths::{lexical_clean, AntigravityPaths};
 use crate::proto;
 use crate::safety::{
-    check_git_status, contains_bytes_path_boundary, contains_path_boundary,
+    check_git_status, contains_bytes_path_boundary_streaming, contains_path_boundary,
     file_uri_to_path_string, path_to_file_uri, validate_deletable_dir, workspace_uri_matches,
     GitSafetyInfo,
 };
@@ -256,13 +256,19 @@ pub fn resolve_target(
         .unwrap_or("")
         .to_string();
 
+    let cleaned_keywords: Vec<String> = keywords
+        .iter()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .collect();
+
     Ok(TargetSpec {
         raw_input: raw.to_string(),
         canonical_path: resolved_path,
         path_str,
         file_uri,
         basename,
-        keywords: keywords.to_vec(),
+        keywords: cleaned_keywords,
     })
 }
 
@@ -277,7 +283,7 @@ pub fn build_purge_plan(
     }
 
     // 1. SQLite matches
-    let db_matches = sqlite::find_matches(
+    let mut db_matches = sqlite::find_matches(
         &paths.summaries_db,
         &target.path_str,
         &target.file_uri,
@@ -360,6 +366,23 @@ pub fn build_purge_plan(
                 }
             }
         }
+    }
+
+    // 2b. If disk sweep found orphan UUIDs, feed them back into SQLite so any remaining
+    //     `conversations_fts` chunks, `conversation_parents` links, or child subagents
+    //     keyed by those orphan UUIDs are also discovered and purged.
+    if !orphan_uuids.is_empty() && db_matches.db_exists {
+        db_matches = sqlite::find_matches_with_seeds(
+            &paths.summaries_db,
+            &target.path_str,
+            &target.file_uri,
+            &target.basename,
+            &target.keywords,
+            &orphan_uuids,
+        )?;
+        db_matches
+            .conversations
+            .retain(|c| !orphan_uuids.contains(&c.conversation_id));
     }
 
     let mut all_uuids: BTreeSet<String> = db_matches.matched_ids.clone();
@@ -604,7 +627,7 @@ fn contains_standalone_name(line: &str, name: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = idx + 1;
+        start = idx + line[idx..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -621,13 +644,22 @@ pub fn line_matches_target(line: &str, target: &TargetSpec, uuids: &BTreeSet<Str
     }
 
     if !target.keywords.is_empty() {
-        let lower = line.to_ascii_lowercase();
-        if target
-            .keywords
-            .iter()
-            .any(|kw| !kw.is_empty() && lower.contains(&kw.to_ascii_lowercase()))
-        {
-            return true;
+        // Never use `--keyword` to scrub a log line whose `--add-dir=` flag explicitly points
+        // solely to a *different* workspace (e.g. `acme-prototype-v2`).
+        let line_dirs = extract_add_dir_paths(line);
+        let explicitly_other_workspace = !line_dirs.is_empty()
+            && !line_dirs
+                .iter()
+                .any(|d| workspace_uri_matches(d, &target.path_str, &target.file_uri));
+        if !explicitly_other_workspace {
+            let lower = line.to_ascii_lowercase();
+            if target
+                .keywords
+                .iter()
+                .any(|kw| !kw.is_empty() && lower.contains(&kw.to_ascii_lowercase()))
+            {
+                return true;
+            }
         }
     }
 
@@ -742,10 +774,16 @@ fn extract_add_dir_paths(line: &str) -> Vec<String> {
         } else if let Some(quoted) = after.strip_prefix('\'') {
             quoted.split('\'').next().unwrap_or("")
         } else {
-            after.split_whitespace().next().unwrap_or("")
+            after
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ']' | '}' | ';' | '\0')
+                })
+                .next()
+                .unwrap_or("")
         };
-        if !token.is_empty() && token.starts_with('/') {
-            results.push(token.trim_end_matches('/').to_string());
+        let cleaned = token.trim_end_matches('/');
+        if !cleaned.is_empty() && cleaned.starts_with('/') {
+            results.push(cleaned.to_string());
         }
         rest = after;
     }
@@ -776,28 +814,35 @@ fn dir_contains_target_bytes(dir: &Path, path_bytes: &[u8], uri_bytes: &[u8]) ->
 }
 
 /// Streaming byte-slice search across arbitrarily large binary or text files (equivalent
-/// to `grep -a`, with overlap across chunk boundaries so matches are never split).
+/// to `grep -a`, with overlap across chunk boundaries so matches are never split and
+/// chunk-end prefix collisions like `acme-prototype` + `-v2` never false-positive).
 pub fn file_contains_target_bytes(path: &Path, path_bytes: &[u8], uri_bytes: &[u8]) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
     };
     let max_needle = path_bytes.len().max(uri_bytes.len()).max(1);
-    let overlap = max_needle + 2;
+    // Keep 4 extra bytes of left context (covers 3-byte protobuf tag+varint header + 1 byte)
+    // so deferred end-of-chunk matches always have full left & right context on the next read.
+    let overlap = max_needle + 4;
     let chunk_size = 64 * 1024;
     let mut buf = vec![0u8; chunk_size + overlap];
     let mut carry = 0usize;
 
     loop {
         let read_n = match file.read(&mut buf[carry..carry + chunk_size]) {
-            Ok(0) => break,
+            Ok(0) => {
+                let slice = &buf[..carry];
+                return contains_bytes_path_boundary_streaming(slice, path_bytes, true)
+                    || contains_bytes_path_boundary_streaming(slice, uri_bytes, true);
+            }
             Ok(n) => n,
             Err(_) => return false,
         };
         let total = carry + read_n;
         let slice = &buf[..total];
 
-        if contains_bytes_path_boundary(slice, path_bytes)
-            || contains_bytes_path_boundary(slice, uri_bytes)
+        if contains_bytes_path_boundary_streaming(slice, path_bytes, false)
+            || contains_bytes_path_boundary_streaming(slice, uri_bytes, false)
         {
             return true;
         }
@@ -809,8 +854,6 @@ pub fn file_contains_target_bytes(path: &Path, path_bytes: &[u8], uri_bytes: &[u
             carry = total;
         }
     }
-
-    false
 }
 
 pub fn dir_size_bytes(dir: &Path) -> (usize, u64) {
@@ -823,4 +866,30 @@ pub fn dir_size_bytes(dir: &Path) -> (usize, u64) {
         }
     }
     (files, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_name_handles_multibyte_utf8_without_panic() {
+        assert!(!contains_standalone_name(
+            "Notes for über-app-v2 and проект-2",
+            "über-app"
+        ));
+        assert!(contains_standalone_name(
+            "Notes for über-app-v2 and `über-app`.",
+            "über-app"
+        ));
+    }
+
+    #[test]
+    fn extract_add_dir_strips_json_punctuation() {
+        let json_line = r#"{"args":["agy","--add-dir=/home/user/projects/demo/","--hub"]}"#;
+        assert_eq!(
+            extract_add_dir_paths(json_line),
+            vec!["/home/user/projects/demo".to_string()]
+        );
+    }
 }

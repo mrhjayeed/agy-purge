@@ -156,6 +156,36 @@ pub fn find_matches(
     target_basename: &str,
     keywords: &[String],
 ) -> Result<DbMatchResult> {
+    find_matches_with_seeds(
+        db_path,
+        target_path,
+        target_uri,
+        target_basename,
+        keywords,
+        &BTreeSet::new(),
+    )
+}
+
+#[derive(Debug, Clone)]
+struct RawSummaryRow {
+    id: String,
+    title: Option<String>,
+    uris: Option<String>,
+    preview: Option<String>,
+}
+
+/// Same as [`find_matches`], additionally seeding `extra_seed_ids` (such as orphan UUIDs
+/// discovered on disk whose `conversation_summaries` row was already removed) so any
+/// remaining `conversations_fts` chunks, `conversation_parents` links, and child subagents
+/// tied to those UUIDs are also discovered and purged.
+pub fn find_matches_with_seeds(
+    db_path: &Path,
+    target_path: &str,
+    target_uri: &str,
+    target_basename: &str,
+    keywords: &[String],
+    extra_seed_ids: &BTreeSet<String>,
+) -> Result<DbMatchResult> {
     if !db_path.is_file() {
         return Ok(DbMatchResult {
             db_exists: false,
@@ -181,7 +211,10 @@ pub fn find_matches(
         .filter(|k| !k.is_empty())
         .collect();
 
+    let mut summary_rows: Vec<RawSummaryRow> = Vec::new();
     let mut all_summaries: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut all_edges: Vec<(String, String)> = Vec::new();
 
     if schema.has_summaries && schema.summaries_cols.contains("conversation_id") {
         let has_title = schema.summaries_cols.contains("title");
@@ -212,110 +245,122 @@ pub fn find_matches(
             ))
         })?;
 
-        let mut summary_parent_edges: Vec<(String, String)> = Vec::new();
-
         for row in rows.flatten() {
             let (id, title, uris, preview, parent_id) = row;
             if let Some(pid) = parent_id {
-                if !pid.trim().is_empty() {
-                    summary_parent_edges.push((id.clone(), pid));
+                let trimmed_pid = pid.trim();
+                if !trimmed_pid.is_empty() {
+                    children_by_parent
+                        .entry(trimmed_pid.to_string())
+                        .or_default()
+                        .push(id.clone());
                 }
             }
             all_summaries.insert(id.clone(), (title.clone(), uris.clone()));
-
-            let mut reason: Option<String> = None;
-
-            let mut has_other_workspace = false;
-            if let Some(ref uri_str) = uris {
-                let extracted = extract_workspace_uris(uri_str);
-                let uri_match = extracted
-                    .iter()
-                    .any(|u| workspace_uri_matches(u, target_path, target_uri))
-                    || workspace_uri_matches(uri_str, target_path, target_uri);
-                if uri_match {
-                    reason = Some("workspace URI match".to_string());
-                } else if !extracted.is_empty() {
-                    has_other_workspace = true;
-                }
-            }
-
-            if reason.is_none() && !has_other_workspace {
-                if let Some(ref prev) = preview {
-                    if contains_path_boundary(prev, target_path)
-                        || contains_path_boundary(prev, target_uri)
-                    {
-                        reason = Some("workspace path in preview".to_string());
-                    }
-                }
-            }
-
-            // `--keyword` matches conversations with no assigned workspace (e.g. pre-repo
-            // brainstorms) without accidentally wiping conversations explicitly belonging
-            // to a different workspace (such as `acme-prototype-v2`).
-            if reason.is_none() && !has_other_workspace && !lower_keywords.is_empty() {
-                for kw in &lower_keywords {
-                    let in_title = title
-                        .as_deref()
-                        .map(|t| t.to_ascii_lowercase().contains(kw))
-                        .unwrap_or(false);
-                    let in_prev = preview
-                        .as_deref()
-                        .map(|p| p.to_ascii_lowercase().contains(kw))
-                        .unwrap_or(false);
-                    if in_title || in_prev {
-                        reason = Some(format!("keyword '{kw}'"));
-                        break;
-                    }
-                }
-            }
-
-            if let Some(match_reason) = reason {
-                result.matched_ids.insert(id.clone());
-                result.conversations.push(MatchedConversation {
-                    conversation_id: id,
-                    title,
-                    workspace_uris: uris,
-                    match_reason,
-                });
-            } else if has_other_workspace {
-                result.other_workspace_ids.insert(id);
-            }
+            summary_rows.push(RawSummaryRow {
+                id,
+                title,
+                uris,
+                preview,
+            });
         }
-        // Expand matched conversation IDs through both `conversation_summaries.parent_conversation_id`
-        // and `conversation_parents` to capture descendant subagent conversations.
-        let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (child, parent) in summary_parent_edges {
-            children_by_parent.entry(parent).or_default().push(child);
-        }
+    }
 
-        let mut all_edges: Vec<(String, String)> = Vec::new();
-        if schema.has_parents
-            && schema.parents_cols.contains("conversation_id")
-            && schema.parents_cols.contains("parent_id")
-        {
-            let mut stmt =
-                conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for (child, parent) in rows.flatten() {
-                children_by_parent
-                    .entry(parent.clone())
-                    .or_default()
-                    .push(child.clone());
-                all_edges.push((child, parent));
+    if schema.has_parents
+        && schema.parents_cols.contains("conversation_id")
+        && schema.parents_cols.contains("parent_id")
+    {
+        let mut stmt =
+            conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for (child, parent) in rows.flatten() {
+            children_by_parent
+                .entry(parent.clone())
+                .or_default()
+                .push(child.clone());
+            all_edges.push((child, parent));
+        }
+    }
+
+    // Pass 1: Direct workspace URI ownership from `conversation_summaries` + `extra_seed_ids`.
+    let mut explicit_target_ids: BTreeSet<String> = BTreeSet::new();
+    for row in &summary_rows {
+        let mut uri_matched = false;
+        let mut has_other_workspace = false;
+
+        if let Some(ref uri_str) = row.uris {
+            let extracted = extract_workspace_uris(uri_str);
+            uri_matched = extracted
+                .iter()
+                .any(|u| workspace_uri_matches(u, target_path, target_uri))
+                || workspace_uri_matches(uri_str, target_path, target_uri);
+            if !uri_matched && !extracted.is_empty() {
+                has_other_workspace = true;
             }
         }
 
-        let mut queue: VecDeque<String> = result.matched_ids.iter().cloned().collect();
+        if uri_matched {
+            explicit_target_ids.insert(row.id.clone());
+            result.matched_ids.insert(row.id.clone());
+            result.conversations.push(MatchedConversation {
+                conversation_id: row.id.clone(),
+                title: row.title.clone(),
+                workspace_uris: row.uris.clone(),
+                match_reason: "workspace URI match".to_string(),
+            });
+        } else if has_other_workspace {
+            result.other_workspace_ids.insert(row.id.clone());
+        } else if extra_seed_ids.contains(&row.id) {
+            explicit_target_ids.insert(row.id.clone());
+            result.matched_ids.insert(row.id.clone());
+            result.conversations.push(MatchedConversation {
+                conversation_id: row.id.clone(),
+                title: row.title.clone(),
+                workspace_uris: row.uris.clone(),
+                match_reason: "orphan artifact match".to_string(),
+            });
+        }
+    }
+
+    // Seed any disk-orphan UUIDs whose `conversation_summaries` row no longer exists.
+    for seed in extra_seed_ids {
+        if !all_summaries.contains_key(seed) && !result.other_workspace_ids.contains(seed) {
+            result.matched_ids.insert(seed.clone());
+        }
+    }
+
+    // Pass 2a: Propagate `other_workspace_ids` transitively down `children_by_parent` so
+    // subagents spawned by *other* workspaces (which often have empty `workspace_uris`)
+    // inherit their parent's workspace protection.
+    {
+        let mut queue: VecDeque<String> = result.other_workspace_ids.iter().cloned().collect();
         while let Some(curr) = queue.pop_front() {
             if let Some(children) = children_by_parent.get(&curr) {
                 for child in children {
-                    if result.matched_ids.insert(child.clone()) {
-                        result.other_workspace_ids.remove(child);
+                    if !explicit_target_ids.contains(child)
+                        && result.other_workspace_ids.insert(child.clone())
+                    {
+                        queue.push_back(child.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Helper to propagate `result.matched_ids` transitively to descendant subagents.
+    let expand_matched_children = |res: &mut DbMatchResult, seeds: Vec<String>| {
+        let mut queue: VecDeque<String> = seeds.into_iter().collect();
+        while let Some(curr) = queue.pop_front() {
+            if let Some(children) = children_by_parent.get(&curr) {
+                for child in children {
+                    if !res.other_workspace_ids.contains(child)
+                        && res.matched_ids.insert(child.clone())
+                    {
                         let (title, uris) =
                             all_summaries.get(child).cloned().unwrap_or((None, None));
-                        result.conversations.push(MatchedConversation {
+                        res.conversations.push(MatchedConversation {
                             conversation_id: child.clone(),
                             title,
                             workspace_uris: uris,
@@ -326,12 +371,67 @@ pub fn find_matches(
                 }
             }
         }
+    };
 
-        result.parent_links_count = all_edges
-            .iter()
-            .filter(|(c, p)| result.matched_ids.contains(c) || result.matched_ids.contains(p))
-            .count();
+    // Pass 2b: Propagate direct target matches to their subagents.
+    let initial_matched: Vec<String> = result.matched_ids.iter().cloned().collect();
+    expand_matched_children(&mut result, initial_matched);
+
+    // Pass 3: Apply fallback preview-path and `--keyword` matching ONLY to conversations
+    // that are neither matched nor owned (directly or via parent) by another workspace.
+    let mut newly_matched: Vec<String> = Vec::new();
+    for row in &summary_rows {
+        if result.matched_ids.contains(&row.id) || result.other_workspace_ids.contains(&row.id) {
+            continue;
+        }
+
+        let mut reason: Option<String> = None;
+        if let Some(ref prev) = row.preview {
+            if contains_path_boundary(prev, target_path) || contains_path_boundary(prev, target_uri)
+            {
+                reason = Some("workspace path in preview".to_string());
+            }
+        }
+
+        if reason.is_none() && !lower_keywords.is_empty() {
+            for kw in &lower_keywords {
+                let in_title = row
+                    .title
+                    .as_deref()
+                    .map(|t| t.to_ascii_lowercase().contains(kw))
+                    .unwrap_or(false);
+                let in_prev = row
+                    .preview
+                    .as_deref()
+                    .map(|p| p.to_ascii_lowercase().contains(kw))
+                    .unwrap_or(false);
+                if in_title || in_prev {
+                    reason = Some(format!("keyword '{kw}'"));
+                    break;
+                }
+            }
+        }
+
+        if let Some(match_reason) = reason {
+            result.matched_ids.insert(row.id.clone());
+            result.conversations.push(MatchedConversation {
+                conversation_id: row.id.clone(),
+                title: row.title.clone(),
+                workspace_uris: row.uris.clone(),
+                match_reason,
+            });
+            newly_matched.push(row.id.clone());
+        }
     }
+
+    if !newly_matched.is_empty() {
+        expand_matched_children(&mut result, newly_matched);
+    }
+
+    result.parent_links_count = all_edges
+        .iter()
+        .filter(|(c, p)| result.matched_ids.contains(c) || result.matched_ids.contains(p))
+        .count();
 
     // Match rows in `conversations_fts`.
     // Note: Never match by bare `target_basename` alone, because two different workspaces can

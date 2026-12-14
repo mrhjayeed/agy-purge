@@ -1,7 +1,8 @@
 use crate::paths::{lexical_clean, AntigravityPaths};
 use anyhow::{bail, Result};
 use serde::Serialize;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use url::Url;
 
@@ -14,49 +15,97 @@ pub struct GitSafetyInfo {
 
 /// Validate that a directory is safe to delete. Unconditionally refuses root,
 /// home, `~/.gemini`, `~/.config`, system directories, and any ancestor of `$HOME`
-/// or `~/.gemini`.
+/// or `~/.gemini` — checking both lexical and canonicalized (symlink-resolved) paths
+/// so symlinked `$HOME` setups (e.g. `/home` -> `/var/home` on Fedora Atomic/Silverblue)
+/// can never bypass protection.
 pub fn validate_deletable_dir(target: &Path, paths: &AntigravityPaths) -> Result<()> {
-    let clean = lexical_clean(target);
-    let home = lexical_clean(&paths.home_dir);
-    let gemini = lexical_clean(&paths.gemini_dir);
-    let config = lexical_clean(&paths.config_root);
+    let target_variants = path_variants(target);
+    let home_variants = path_variants(&paths.home_dir);
+    let gemini_variants = path_variants(&paths.gemini_dir);
+    let config_variants = path_variants(&paths.config_root);
 
     let forbidden_exact: &[&str] = &[
-        "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/media", "/mnt", "/opt",
-        "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
+        "/",
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/home",
+        "/var/home",
+        "/lib",
+        "/lib64",
+        "/media",
+        "/mnt",
+        "/opt",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/srv",
+        "/sys",
+        "/tmp",
+        "/usr",
+        "/var",
     ];
 
-    if let Some(s) = clean.to_str() {
-        if forbidden_exact.contains(&s) {
+    let mut forbidden_paths: Vec<PathBuf> = forbidden_exact.iter().map(PathBuf::from).collect();
+    for p in forbidden_exact {
+        if let Ok(canon) = fs::canonicalize(p) {
+            let cleaned = lexical_clean(&canon);
+            if !forbidden_paths.contains(&cleaned) {
+                forbidden_paths.push(cleaned);
+            }
+        }
+    }
+
+    for clean in &target_variants {
+        if forbidden_paths.contains(clean) {
             bail!(
                 "Refusing to delete protected system directory: {}",
                 clean.display()
             );
         }
-    }
 
-    if clean == home || home.starts_with(&clean) {
-        bail!(
-            "Refusing to delete home directory or an ancestor of $HOME: {}",
-            clean.display()
-        );
-    }
+        for home in &home_variants {
+            if clean == home || home.starts_with(clean) {
+                bail!(
+                    "Refusing to delete home directory or an ancestor of $HOME: {}",
+                    clean.display()
+                );
+            }
+        }
 
-    if clean == gemini || gemini.starts_with(&clean) || clean.starts_with(&gemini) {
-        bail!(
-            "Refusing to delete Antigravity/Gemini storage directory directly: {}",
-            clean.display()
-        );
-    }
+        for gemini in &gemini_variants {
+            if clean == gemini || gemini.starts_with(clean) || clean.starts_with(gemini) {
+                bail!(
+                    "Refusing to delete Antigravity/Gemini storage directory directly: {}",
+                    clean.display()
+                );
+            }
+        }
 
-    if clean == config || config.starts_with(&clean) {
-        bail!(
-            "Refusing to delete XDG config directory or an ancestor: {}",
-            clean.display()
-        );
+        for config in &config_variants {
+            if clean == config || config.starts_with(clean) {
+                bail!(
+                    "Refusing to delete XDG config directory or an ancestor: {}",
+                    clean.display()
+                );
+            }
+        }
     }
 
     Ok(())
+}
+
+fn path_variants(p: &Path) -> Vec<PathBuf> {
+    let mut out = vec![lexical_clean(p)];
+    if let Ok(canon) = fs::canonicalize(p) {
+        let cleaned = lexical_clean(&canon);
+        if !out.contains(&cleaned) {
+            out.push(cleaned);
+        }
+    }
+    out
 }
 
 /// Inspect a target directory for uncommitted git changes or unpushed commits so the
@@ -165,7 +214,7 @@ pub fn contains_path_boundary(haystack: &str, needle: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = idx + 1;
+        start = idx + haystack[idx..].chars().next().map_or(1, char::len_utf8);
     }
 
     false
@@ -174,6 +223,17 @@ pub fn contains_path_boundary(haystack: &str, needle: &str) -> bool {
 /// Check whether `haystack` contains a path byte slice respecting path boundaries.
 /// Used for binary/protobuf file scanning (`grep -ria` equivalent).
 pub fn contains_bytes_path_boundary(haystack: &[u8], needle: &[u8]) -> bool {
+    contains_bytes_path_boundary_streaming(haystack, needle, true)
+}
+
+/// Streaming variant of `contains_bytes_path_boundary`. When `is_eof` is `false`, a match
+/// flush against the end of `haystack` (`i + nlen == haystack.len()`) is deferred to the
+/// next chunk so a split suffix like `-v2` on the next read cannot cause a false positive.
+pub fn contains_bytes_path_boundary_streaming(
+    haystack: &[u8],
+    needle: &[u8],
+    is_eof: bool,
+) -> bool {
     let needle = trim_trailing_slash_bytes(needle);
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
@@ -185,11 +245,15 @@ pub fn contains_bytes_path_boundary(haystack: &[u8], needle: &[u8]) -> bool {
     let limit = haystack.len() - nlen;
 
     while i <= limit {
+        if i + nlen == haystack.len() && !is_eof {
+            break;
+        }
         if haystack[i] == first && &haystack[i..i + nlen] == needle {
             let left_ok = i == 0
                 || is_left_path_boundary(haystack[i - 1])
                 || is_protobuf_length_prefix(haystack, i);
-            let right_ok = i + nlen == haystack.len() || is_right_path_boundary(haystack[i + nlen]);
+            let right_ok = (i + nlen == haystack.len() && is_eof)
+                || is_right_path_boundary(haystack[i + nlen]);
             if left_ok && right_ok {
                 return true;
             }
@@ -342,6 +406,64 @@ mod tests {
             "file:///home/user/My%20Project",
             "/home/user/My Project",
             &uri
+        ));
+    }
+
+    #[test]
+    fn symlinked_home_cannot_bypass_protection() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real_home = tmp.path().join("var/home/user");
+        let real_gemini = real_home.join(".gemini");
+        let real_config = real_home.join(".config");
+        let real_project = real_home.join("projects/demo");
+        fs::create_dir_all(&real_gemini).unwrap();
+        fs::create_dir_all(&real_config).unwrap();
+        fs::create_dir_all(&real_project).unwrap();
+
+        let sym_home_parent = tmp.path().join("home");
+        fs::create_dir_all(&sym_home_parent).unwrap();
+        let sym_home = sym_home_parent.join("user");
+        symlink(&real_home, &sym_home).unwrap();
+
+        // Simulate `$HOME` pointing at the symlink `/home/user` while `canonicalize` resolves
+        // to `/var/home/user` (Fedora Atomic / Silverblue layout).
+        let paths = AntigravityPaths::from_roots(
+            sym_home.clone(),
+            sym_home.join(".gemini"),
+            sym_home.join(".config"),
+        );
+
+        assert!(validate_deletable_dir(&sym_home, &paths).is_err());
+        assert!(validate_deletable_dir(&real_home, &paths).is_err());
+        assert!(validate_deletable_dir(&real_gemini, &paths).is_err());
+        assert!(validate_deletable_dir(&real_config, &paths).is_err());
+        assert!(validate_deletable_dir(tmp.path(), &paths).is_err());
+        assert!(validate_deletable_dir(&real_project, &paths).is_ok());
+    }
+
+    #[test]
+    fn streaming_boundary_defers_end_of_chunk_match() {
+        let needle = b"/home/user/projects/acme-prototype";
+        // Non-EOF chunk ending right at `acme-prototype` MUST NOT match yet, because the next
+        // chunk might begin with `-v2`!
+        let chunk1 = b"prefix /home/user/projects/acme-prototype";
+        assert!(!contains_bytes_path_boundary_streaming(
+            chunk1, needle, false
+        ));
+        // At true EOF, it DOES match.
+        assert!(contains_bytes_path_boundary_streaming(chunk1, needle, true));
+    }
+
+    #[test]
+    fn utf8_multibyte_paths_do_not_panic() {
+        assert!(!contains_path_boundary(
+            "über-app-v2 and über-app-v3",
+            "über-app"
+        ));
+        assert!(contains_path_boundary(
+            "über-app-v2 and über-app/src",
+            "über-app"
         ));
     }
 }

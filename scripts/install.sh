@@ -52,11 +52,15 @@ trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 echo "Downloading ${BIN_NAME} ${VERSION} (${TARGET})..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
 
-if curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS" 2>/dev/null; then
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$TMP_DIR" && grep " ${ARCHIVE}\$" SHA256SUMS | sha256sum -c - >/dev/null)
-    echo "Checksum verified."
+curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"
+if command -v sha256sum >/dev/null 2>&1; then
+  SUM_LINE="$(grep -F " ${ARCHIVE}" "${TMP_DIR}/SHA256SUMS" || true)"
+  if [ -z "$SUM_LINE" ]; then
+    echo "error: checksum entry for ${ARCHIVE} not found in SHA256SUMS" >&2
+    exit 1
   fi
+  printf '%s\n' "$SUM_LINE" | (cd "$TMP_DIR" && sha256sum -c - >/dev/null)
+  echo "Checksum verified."
 fi
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"

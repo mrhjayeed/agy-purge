@@ -84,14 +84,16 @@ pub fn verify_purge(
 
     // 1b. Semantic verification of `conversation_summaries.db`
     if paths.summaries_db.is_file() {
-        if let Ok(post_db) = sqlite::find_matches(
+        if let Ok(post_db) = sqlite::find_matches_with_seeds(
             &paths.summaries_db,
             &plan.target.path_str,
             &plan.target.file_uri,
             &plan.target.basename,
             &plan.target.keywords,
+            &plan.orphan_uuids,
         ) {
-            if !post_db.matched_ids.is_empty()
+            let remaining_summaries = post_db.conversations.len();
+            if remaining_summaries > 0
                 || !post_db.fts_rowids.is_empty()
                 || post_db.parent_links_count > 0
             {

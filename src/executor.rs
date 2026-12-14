@@ -54,12 +54,15 @@ pub fn execute_plan(
 
     // Step 1: Backup SQLite DB if it exists and will be touched.
     let will_touch_db = plan.db_matches.db_exists
-        && (!plan.db_matches.matched_ids.is_empty() || !plan.db_matches.fts_rowids.is_empty());
+        && (!plan.all_uuids.is_empty()
+            || !plan.db_matches.fts_rowids.is_empty()
+            || plan.db_matches.parent_links_count > 0);
     if will_touch_db {
-        let ts = Local::now().format("%Y%m%d-%H%M%S");
+        let ts = Local::now().format("%Y%m%d-%H%M%S.%3f");
+        let pid = std::process::id();
         let backup_path = paths
             .antigravity_dir
-            .join(format!("conversation_summaries.db.bak.{ts}"));
+            .join(format!("conversation_summaries.db.bak.{ts}.{pid}"));
         sqlite::backup_database(&paths.summaries_db, &backup_path)?;
         if verbose {
             eprintln!("[verbose] Created SQLite backup: {}", backup_path.display());
@@ -107,7 +110,7 @@ pub fn execute_plan(
     if will_touch_db {
         match sqlite::purge_database(
             &paths.summaries_db,
-            &plan.db_matches.matched_ids,
+            &plan.all_uuids,
             &plan.db_matches.fts_rowids,
         ) {
             Ok(stats) => {
@@ -207,20 +210,31 @@ pub fn execute_plan(
         }
     }
 
-    // Step 6: Remove target project directory on disk.
-    if plan.project_dir.will_delete && plan.project_dir.path.exists() {
-        fs::remove_dir_all(&plan.project_dir.path).with_context(|| {
-            format!(
-                "Failed to delete project directory {}",
-                plan.project_dir.path.display()
-            )
-        })?;
-        report.project_dir_removed = true;
-        if verbose {
-            eprintln!(
-                "[verbose] Deleted project directory {}",
-                plan.project_dir.path.display()
-            );
+    // Step 6: Remove target project directory on disk (handles symlinked project path safely).
+    if plan.project_dir.will_delete {
+        if let Ok(meta) = fs::symlink_metadata(&plan.project_dir.path) {
+            if meta.file_type().is_symlink() {
+                fs::remove_file(&plan.project_dir.path).with_context(|| {
+                    format!(
+                        "Failed to remove project symlink {}",
+                        plan.project_dir.path.display()
+                    )
+                })?;
+            } else {
+                fs::remove_dir_all(&plan.project_dir.path).with_context(|| {
+                    format!(
+                        "Failed to delete project directory {}",
+                        plan.project_dir.path.display()
+                    )
+                })?;
+            }
+            report.project_dir_removed = true;
+            if verbose {
+                eprintln!(
+                    "[verbose] Deleted project directory {}",
+                    plan.project_dir.path.display()
+                );
+            }
         }
     }
 

@@ -6,7 +6,7 @@
 
 **One-command surgical purge for Google Antigravity projects on Linux.**
 
-Deleting a project in the Google Antigravity UI unregisters the active workspace, but leaves behind hidden local state across `~/.gemini/antigravity/`, SQLite full-text indexes, CLI launch logs, and IDE `workspaceStorage` folders.
+Deleting a project in the Google Antigravity UI unregisters the active workspace, but leaves behind hidden local state across `~/.gemini/antigravity/`, SQLite full-text indexes, Hub Protobuf caches, `~/.gemini/config/projects/`, CLI launch logs, and IDE `workspaceStorage` folders.
 
 `agy-purge` is a fast, zero-dependency Rust CLI that cleanly wipes a project directory and **all** of its residual Antigravity state in a single command—without touching any of your other workspaces.
 
@@ -14,13 +14,13 @@ Deleting a project in the Google Antigravity UI unregisters the active workspace
 
 ## Features
 
-- **Single-command complete purge** — deletes the project directory (optional via `--keep-dir`), per-conversation artifacts, SQLite index entries, launch logs, and editor `workspaceStorage`.
+- **Single-command complete purge** — deletes the project directory (optional via `--keep-dir`), per-conversation artifacts, SQLite index entries, Hub Protobuf summary cache entries, project registry configs, launch logs, and editor `workspaceStorage`.
 - **Interactive fuzzy picker** — run bare `agy-purge` to browse and fuzzy-select any discovered Antigravity workspace.
-- **Boundary-safe matching** — purging `app` or `acme-prototype` will never touch `my-app` or `acme-prototype-v2`.
-- **Transitive subagent cleanup** — follows `conversation_parents` links to remove child subagent threads and also sweeps `brain/`, `annotations/`, and `conversations/` for orphaned binary/protobuf matches.
-- **Transactional SQLite + `VACUUM` + Online Backup** — bundles SQLite 3 (with FTS5), snapshots `conversation_summaries.db` via SQLite's Online Backup API before modifying, rolls back automatically on error, compacts freed pages with `VACUUM`, and removes the temporary backup only after a zero-residual audit passes.
+- **Full-path workspace isolation** — boundary-safe matching ensures purging `acme-prototype` never touches `acme-prototype-v2`, and purging `/home/user/projects/app` never touches `/home/user/work/app` (requiring `<parent>/<basename>` confirmation when duplicate basenames exist).
+- **Transitive subagent & orphan cleanup** — follows `conversation_parents` and `parent_conversation_id` links to remove child subagents (while protecting other workspaces' subagents), sweeps `brain/`, `annotations/`, and `conversations/` for orphaned binary/protobuf matches, and feeds orphan UUIDs back into SQLite cleanup.
+- **Transactional SQLite + `VACUUM` + Online Backup** — bundles SQLite 3 (with FTS5), snapshots `conversation_summaries.db` via SQLite's Online Backup API before modifying, rolls back automatically on error, compacts freed pages with `VACUUM`, and removes the temporary backup only after a zero-residual semantic audit passes.
 - **Active process guard** — inspects `/proc` and refuses to modify live databases while `agy` or Antigravity IDE is running (override with `--force`).
-- **Path & Git safety** — unconditionally blocks deleting `/`, `$HOME`, `~/.gemini`, `~/.config`, and system directories; warns on uncommitted changes or unpushed commits; requires typing the project name before deleting a folder on disk.
+- **Path & Git safety** — checks both lexical and symlink-resolved canonical paths to unconditionally block deleting `/`, `$HOME`, `~/.gemini`, `~/.config`, and system directories (including symlinked `/home` → `/var/home` layouts); warns on uncommitted changes or unpushed commits; requires typing the project name (or `<parent>/<basename>`) before deleting a folder on disk.
 - **Advisory-only protection** — never silently edits `~/.gemini/GEMINI.md` or IDE `globalStorage/state.vscdb`; reports exact references instead.
 
 ---
@@ -136,9 +136,10 @@ Options:
 ## Development
 
 ```bash
-cargo fmt --check
+sh -n scripts/install.sh
+cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --all-targets
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on reporting issues and submitting pull requests.

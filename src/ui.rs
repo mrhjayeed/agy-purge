@@ -95,8 +95,9 @@ pub fn print_running_processes_error(procs: &[RunningProcess]) {
         procs.len()
     );
     for p in procs {
-        let cmd = if p.cmdline.len() > 90 {
-            format!("{}...", &p.cmdline[..90])
+        let cmd = if p.cmdline.chars().count() > 90 {
+            let prefix: String = p.cmdline.chars().take(90).collect();
+            format!("{prefix}...")
         } else {
             p.cmdline.clone()
         };
@@ -169,11 +170,12 @@ pub fn print_purge_plan(plan: &PurgePlan, dry_run: bool) {
     }
 
     // 2. Conversations & artifacts
+    let db_conv_count = plan.all_uuids.len().saturating_sub(plan.orphan_uuids.len());
     println!("\n  {}", style("Antigravity State:").bold());
     println!(
         "    Matched conversations:  {} ({} from DB, {} orphan on disk)",
         plan.all_uuids.len(),
-        plan.db_matches.matched_ids.len(),
+        db_conv_count,
         plan.orphan_uuids.len()
     );
     for c in &plan.db_matches.conversations {

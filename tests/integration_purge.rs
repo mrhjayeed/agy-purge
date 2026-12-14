@@ -551,9 +551,12 @@ fn test_keyword_flag_matches_title_only_conversations() {
     assert_eq!(env.count_rows("conversation_summaries"), 2);
     assert_eq!(env.count_rows("conversations_fts"), 2);
 
-    // Sibling projects still intact.
+    // Sibling projects still intact, INCLUDING `acme-prototype-v2`'s line in `install.log`!
     assert!(env.acme_v2_dir.is_dir());
     assert!(env.other_dir.is_dir());
+    let log_after = fs::read_to_string(&env.install_log).unwrap();
+    assert!(log_after.contains("acme-prototype-v2"));
+    assert!(log_after.contains("other-project"));
 }
 
 #[test]
@@ -908,6 +911,185 @@ fn test_same_basename_different_parent_dir_is_completely_isolated() {
     let log_after = fs::read_to_string(&install_log).unwrap();
     assert!(!log_after.contains(&proj_str));
     assert!(log_after.contains(&work_str));
+}
+
+#[test]
+fn test_other_workspace_subagent_is_protected_from_keyword_and_orphan_sweep() {
+    let env = TestEnv::setup();
+    let agy = env.gemini.join("antigravity");
+    let acme_str = env.acme_dir.to_string_lossy().to_string();
+
+    // Create a subagent child (`uuid-other-child`) of `uuid-other-1` with EMPTY `workspace_uris`
+    // whose title mentions `Acme` AND whose disk artifacts mention `acme-prototype`'s full path!
+    let brain = agy.join("brain/uuid-other-child");
+    fs::create_dir_all(&brain).unwrap();
+    fs::write(
+        brain.join("transcript.jsonl"),
+        format!("Subagent inspected {acme_str}/README.md\n"),
+    )
+    .unwrap();
+    fs::write(
+        agy.join("conversations/uuid-other-child.pb"),
+        format!("\x0a\x10{acme_str}\x12\x05child"),
+    )
+    .unwrap();
+
+    let conn = Connection::open(&env.db_path).unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+        (
+            "uuid-other-child",
+            "Acme Comparison Subagent",
+            format!("Read {acme_str}"),
+            "",
+        ),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_parents VALUES (?1, ?2)",
+        ("uuid-other-child", "uuid-other-1"),
+    )
+    .unwrap();
+    drop(conn);
+
+    env.cmd()
+        .args([
+            "--yes",
+            "--force",
+            "-k",
+            "Acme",
+            env.acme_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PASS:"));
+
+    // `uuid-other-child` inherited ownership from `uuid-other-1` and MUST survive!
+    assert!(brain.join("transcript.jsonl").is_file());
+    assert!(agy.join("conversations/uuid-other-child.pb").is_file());
+    let conn = Connection::open(&env.db_path).unwrap();
+    let still_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM conversation_summaries WHERE conversation_id = 'uuid-other-child'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(still_exists, 1);
+}
+
+#[test]
+fn test_orphan_on_disk_also_cleans_leftover_fts_parents_and_subagents() {
+    let env = TestEnv::setup();
+    let agy = env.gemini.join("antigravity");
+
+    // Simulate a partially UI-deleted conversation: `uuid-acme-orphan` is ONLY on disk (no row
+    // in `conversation_summaries`), but still has a leftover FTS chunk (keyed by `conversation_id`)
+    // AND a `conversation_parents` link to `uuid-orphan-subagent`!
+    let sub_brain = agy.join("brain/uuid-orphan-subagent");
+    fs::create_dir_all(&sub_brain).unwrap();
+    fs::write(sub_brain.join("task.md"), "subagent without path").unwrap();
+
+    let conn = Connection::open(&env.db_path).unwrap();
+    conn.execute_batch(
+        "
+        DROP TABLE conversations_fts;
+        CREATE VIRTUAL TABLE conversations_fts USING fts5(
+            conversation_id UNINDEXED,
+            workspace,
+            project,
+            user_body,
+            agent_body
+        );
+        ",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversations_fts VALUES ('uuid-acme-orphan', '', '', 'leftover chunk without path', 'reply')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversations_fts VALUES ('uuid-other-1', '', '', 'keep other chunk', 'reply')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_parents VALUES ('uuid-orphan-subagent', 'uuid-acme-orphan')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    env.cmd()
+        .args(["--yes", "--force", env.acme_dir.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PASS:"));
+
+    assert!(!sub_brain.exists());
+    assert_eq!(env.count_rows("conversation_parents"), 0);
+    assert_eq!(env.count_rows("conversations_fts"), 1);
+}
+
+#[test]
+fn test_64kib_chunk_boundary_prefix_collision_is_not_swept() {
+    let env = TestEnv::setup();
+    let agy = env.gemini.join("antigravity");
+    let acme_bytes = env.acme_dir.to_string_lossy().as_bytes().to_vec();
+
+    // Place `.../acme-prototype` so its last byte lands at exact index `65536 - 1` (end of the
+    // first 64 KiB read chunk) and `-v2` begins at byte `65536`!
+    let chunk_size = 64 * 1024;
+    let pad_len = chunk_size - acme_bytes.len();
+    let mut payload = vec![b' '; pad_len];
+    payload.extend_from_slice(&acme_bytes);
+    payload.extend_from_slice(b"-v2 trailing data");
+    assert_eq!(&payload[pad_len..chunk_size], acme_bytes.as_slice());
+    assert_eq!(&payload[chunk_size..chunk_size + 3], b"-v2");
+
+    let edge_pb = agy.join("conversations/uuid-chunk-edge.pb");
+    fs::write(&edge_pb, &payload).unwrap();
+
+    env.cmd()
+        .args(["--yes", "--force", env.acme_dir.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PASS:"));
+
+    // Must NOT have been falsely swept!
+    assert!(edge_pb.is_file());
+}
+
+#[test]
+fn test_whitespace_keyword_is_ignored() {
+    let env = TestEnv::setup();
+    fs::write(
+        &env.gemini_md,
+        "# Global Rules\n   Indented unrelated rule\n",
+    )
+    .unwrap();
+
+    let out = env
+        .cmd()
+        .args([
+            "--dry-run",
+            "--json",
+            "-k",
+            "   ",
+            env.acme_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let parsed: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let warnings = parsed["plan"]["advisory_warnings"].as_array().unwrap();
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w["path"].as_str().unwrap().ends_with("GEMINI.md")),
+        "Whitespace-only keyword should never match GEMINI.md"
+    );
 }
 
 fn encode_pb_map_entry(uuid: &str, value_payload: &[u8]) -> Vec<u8> {
