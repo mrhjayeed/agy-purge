@@ -269,6 +269,19 @@ pub fn confirm_purge(plan: &PurgePlan) -> Result<bool> {
     if plan.project_dir.will_delete {
         let token = if plan.target.basename.is_empty() {
             "purge".to_string()
+        } else if plan.has_same_name_sibling {
+            // Require `<parent>/<basename>` so a user with both `projects/foo` and `work/foo`
+            // explicitly confirms which copy is being deleted.
+            let parent = plan
+                .target
+                .canonical_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str());
+            match parent {
+                Some(p) if !p.is_empty() => format!("{p}/{}", plan.target.basename),
+                _ => plan.target.path_str.clone(),
+            }
         } else {
             plan.target.basename.clone()
         };

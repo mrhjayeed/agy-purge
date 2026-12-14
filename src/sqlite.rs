@@ -187,13 +187,19 @@ pub fn find_matches(
         let has_title = schema.summaries_cols.contains("title");
         let has_uris = schema.summaries_cols.contains("workspace_uris");
         let has_preview = schema.summaries_cols.contains("preview");
+        let has_parent_col = schema.summaries_cols.contains("parent_conversation_id");
 
         let title_expr = if has_title { "title" } else { "NULL" };
         let uris_expr = if has_uris { "workspace_uris" } else { "NULL" };
         let preview_expr = if has_preview { "preview" } else { "NULL" };
+        let parent_expr = if has_parent_col {
+            "parent_conversation_id"
+        } else {
+            "NULL"
+        };
 
         let sql = format!(
-            "SELECT conversation_id, {title_expr}, {uris_expr}, {preview_expr} FROM conversation_summaries"
+            "SELECT conversation_id, {title_expr}, {uris_expr}, {preview_expr}, {parent_expr} FROM conversation_summaries"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
@@ -202,11 +208,19 @@ pub fn find_matches(
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })?;
 
+        let mut summary_parent_edges: Vec<(String, String)> = Vec::new();
+
         for row in rows.flatten() {
-            let (id, title, uris, preview) = row;
+            let (id, title, uris, preview, parent_id) = row;
+            if let Some(pid) = parent_id {
+                if !pid.trim().is_empty() {
+                    summary_parent_edges.push((id.clone(), pid));
+                }
+            }
             all_summaries.insert(id.clone(), (title.clone(), uris.clone()));
 
             let mut reason: Option<String> = None;
@@ -267,27 +281,30 @@ pub fn find_matches(
                 result.other_workspace_ids.insert(id);
             }
         }
-    }
-
-    // Expand matched conversation IDs through `conversation_parents` to capture descendant
-    // subagent conversations linked to matched parent conversations.
-    if schema.has_parents
-        && schema.parents_cols.contains("conversation_id")
-        && schema.parents_cols.contains("parent_id")
-    {
+        // Expand matched conversation IDs through both `conversation_summaries.parent_conversation_id`
+        // and `conversation_parents` to capture descendant subagent conversations.
         let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (child, parent) in summary_parent_edges {
+            children_by_parent.entry(parent).or_default().push(child);
+        }
+
         let mut all_edges: Vec<(String, String)> = Vec::new();
-        let mut stmt =
-            conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for (child, parent) in rows.flatten() {
-            children_by_parent
-                .entry(parent.clone())
-                .or_default()
-                .push(child.clone());
-            all_edges.push((child, parent));
+        if schema.has_parents
+            && schema.parents_cols.contains("conversation_id")
+            && schema.parents_cols.contains("parent_id")
+        {
+            let mut stmt =
+                conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for (child, parent) in rows.flatten() {
+                children_by_parent
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(child.clone());
+                all_edges.push((child, parent));
+            }
         }
 
         let mut queue: VecDeque<String> = result.matched_ids.iter().cloned().collect();
@@ -295,6 +312,7 @@ pub fn find_matches(
             if let Some(children) = children_by_parent.get(&curr) {
                 for child in children {
                     if result.matched_ids.insert(child.clone()) {
+                        result.other_workspace_ids.remove(child);
                         let (title, uris) =
                             all_summaries.get(child).cloned().unwrap_or((None, None));
                         result.conversations.push(MatchedConversation {
@@ -316,6 +334,9 @@ pub fn find_matches(
     }
 
     // Match rows in `conversations_fts`.
+    // Note: Never match by bare `target_basename` alone, because two different workspaces can
+    // share the exact same folder name (e.g. `/home/user/projects/app` vs `/home/user/work/app`).
+    let _ = target_basename;
     if schema.has_fts {
         let candidate_cols: Vec<String> = [
             "conversation_id",
@@ -345,49 +366,58 @@ pub fn find_matches(
                     }
                 }
 
+                // 1. Authoritative check: `conversation_id` (if present and non-empty).
+                if let Some((_, cid)) = vals
+                    .iter()
+                    .find(|(c, v)| *c == "conversation_id" && !v.trim().is_empty())
+                {
+                    if result.matched_ids.contains(cid) {
+                        result.fts_rowids.push(rowid);
+                        continue;
+                    }
+                    if result.other_workspace_ids.contains(cid) {
+                        // Explicitly owned by another workspace (even if it shares the same basename!).
+                        continue;
+                    }
+                }
+
+                // 2. Check explicit `workspace` / `project` path or URI columns.
                 let mut matched = false;
                 let mut belongs_to_other_workspace = false;
 
-                // First pass: evaluate explicit ownership columns (`conversation_id`, `workspace`, `project`).
                 for (col, text) in &vals {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
                     match *col {
-                        "conversation_id" => {
-                            if result.matched_ids.contains(text) {
-                                matched = true;
-                            } else if result.other_workspace_ids.contains(text) {
-                                belongs_to_other_workspace = true;
-                            }
-                        }
                         "workspace" => {
-                            if workspace_uri_matches(text, target_path, target_uri)
-                                || (!target_basename.is_empty()
-                                    && text.trim().eq_ignore_ascii_case(target_basename))
-                            {
+                            if workspace_uri_matches(trimmed, target_path, target_uri) {
                                 matched = true;
-                            } else if !text.trim().is_empty() {
+                                break;
+                            } else {
                                 belongs_to_other_workspace = true;
                             }
                         }
                         "project" => {
-                            if workspace_uri_matches(text, target_path, target_uri)
-                                || (!target_basename.is_empty()
-                                    && text.trim().eq_ignore_ascii_case(target_basename))
-                            {
+                            if workspace_uri_matches(trimmed, target_path, target_uri) {
                                 matched = true;
-                            } else if !text.trim().is_empty() {
+                                break;
+                            } else if trimmed.contains('/') || trimmed.starts_with("file://") {
                                 belongs_to_other_workspace = true;
                             }
                         }
                         _ => {}
                     }
-                    if matched {
-                        break;
-                    }
                 }
 
-                // Second pass: only match body/title path references or keywords on rows NOT
+                if belongs_to_other_workspace && !matched {
+                    continue;
+                }
+
+                // 3. Only match body/title canonical path references or `--keyword` on rows NOT
                 // explicitly owned by another workspace.
-                if !matched && !belongs_to_other_workspace {
+                if !matched {
                     for (col, text) in &vals {
                         if !matches!(*col, "conversation_id" | "workspace" | "project")
                             && (contains_path_boundary(text, target_path)
@@ -399,7 +429,7 @@ pub fn find_matches(
                     }
                 }
 
-                if !matched && !belongs_to_other_workspace && !lower_keywords.is_empty() {
+                if !matched && !lower_keywords.is_empty() {
                     for (_, text) in &vals {
                         let lower = text.to_ascii_lowercase();
                         if lower_keywords.iter().any(|kw| lower.contains(kw)) {

@@ -74,6 +74,10 @@ pub struct ProjectConfigPlan {
 #[derive(Debug, Clone, Serialize)]
 pub struct PurgePlan {
     pub target: TargetSpec,
+    /// True when another discovered Antigravity workspace shares the exact same folder basename
+    /// (e.g. `/home/user/projects/app` vs `/home/user/work/app`), so confirmation prompts require
+    /// typing `<parent>/<basename>` instead of just `<basename>`.
+    pub has_same_name_sibling: bool,
     pub db_matches: DbMatchResult,
     pub orphan_uuids: BTreeSet<String>,
     pub all_uuids: BTreeSet<String>,
@@ -465,11 +469,22 @@ pub fn build_purge_plan(
         git_info,
     };
 
+    // Check whether another discovered workspace shares the exact same basename.
+    let has_same_name_sibling = !target.basename.is_empty()
+        && discover_projects(paths)
+            .unwrap_or_default()
+            .iter()
+            .any(|p| {
+                p.name.eq_ignore_ascii_case(&target.basename)
+                    && p.path.trim_end_matches('/') != target.path_str
+            });
+
     // 7. Advisory warnings (never auto-edited): `~/.gemini/GEMINI.md` and `globalStorage/state.vscdb`
     let advisory_warnings = collect_advisory_warnings(paths, &target);
 
     Ok(PurgePlan {
         target,
+        has_same_name_sibling,
         db_matches,
         orphan_uuids,
         all_uuids,
@@ -506,7 +521,7 @@ pub fn collect_advisory_warnings(
                 let path_hit = contains_path_boundary(line, &target.path_str)
                     || contains_path_boundary(line, &target.file_uri)
                     || (!target.basename.is_empty()
-                        && contains_path_boundary(line, &target.basename));
+                        && contains_standalone_name(line, &target.basename));
                 let kw_hit = lower_kws
                     .iter()
                     .any(|kw| line.to_ascii_lowercase().contains(kw));
@@ -550,6 +565,48 @@ pub fn collect_advisory_warnings(
     }
 
     warnings
+}
+
+/// Match a standalone project name (not preceded by `/`, so `/home/user/work/same-name` does
+/// NOT trigger a false advisory warning when purging `/home/user/projects/same-name`).
+fn contains_standalone_name(line: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let nlen = name.len();
+    let mut start = 0;
+    while let Some(rel) = line[start..].find(name) {
+        let idx = start + rel;
+        let end = idx + nlen;
+        let left_ok = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b' ' | b'\t' | b'"' | b'\'' | b'`' | b'(' | b'[' | b'{' | b':' | b',' | b'='
+            );
+        let right_ok = end == bytes.len()
+            || matches!(
+                bytes[end],
+                b' ' | b'\t'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b')'
+                    | b']'
+                    | b'}'
+                    | b':'
+                    | b','
+                    | b'.'
+                    | b';'
+                    | b'!'
+                    | b'?'
+            );
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 pub fn line_matches_target(line: &str, target: &TargetSpec, uuids: &BTreeSet<String>) -> bool {

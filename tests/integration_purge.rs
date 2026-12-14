@@ -661,6 +661,255 @@ fn test_other_workspace_mentioning_target_path_is_never_purged() {
         .any(|w| w == b"uuid-other-1"));
 }
 
+#[test]
+fn test_same_basename_different_parent_dir_is_completely_isolated() {
+    let root = TempDir::new().unwrap();
+    let home = root.path().join("home");
+    let gemini = home.join(".gemini");
+    let agy = gemini.join("antigravity");
+    let config = home.join(".config");
+
+    let proj_copy = home.join("projects").join("same-name-project");
+    let work_copy = home.join("work").join("same-name-project");
+
+    for d in [
+        &proj_copy,
+        &work_copy,
+        &agy.join("brain"),
+        &agy.join("annotations"),
+        &agy.join("conversations"),
+        &gemini.join("config/projects"),
+        &gemini.join("logs"),
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    fs::write(proj_copy.join("file.txt"), "projects copy").unwrap();
+    fs::write(work_copy.join("file.txt"), "work copy").unwrap();
+
+    let proj_str = proj_copy.to_string_lossy().to_string();
+    let work_str = work_copy.to_string_lossy().to_string();
+
+    for (uuid, path_s) in [("uuid-proj", &proj_str), ("uuid-work", &work_str)] {
+        let brain = agy.join("brain").join(uuid);
+        fs::create_dir_all(&brain).unwrap();
+        fs::write(brain.join("task.md"), format!("dir={path_s}")).unwrap();
+        fs::write(
+            agy.join("annotations").join(format!("{uuid}.pbtxt")),
+            path_s,
+        )
+        .unwrap();
+        fs::write(
+            agy.join("conversations").join(format!("{uuid}.pb")),
+            format!("\x0a\x10{path_s}\x12\x02ok"),
+        )
+        .unwrap();
+    }
+
+    // Real-schema `conversation_summaries.db` with `conversation_id`, `workspace`, and `project`
+    // where BOTH rows have `project = 'same-name-project'`!
+    let db_path = agy.join("conversation_summaries.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT,
+            preview TEXT,
+            workspace_uris TEXT
+        );
+        CREATE VIRTUAL TABLE conversations_fts USING fts5(
+            conversation_id UNINDEXED,
+            workspace,
+            project,
+            user_body,
+            agent_body
+        );
+        CREATE TABLE conversation_parents (
+            conversation_id TEXT PRIMARY KEY,
+            parent_id TEXT NOT NULL
+        );
+        ",
+    )
+    .unwrap();
+
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+        (
+            "uuid-proj",
+            "Projects Session",
+            format!("In {proj_str}"),
+            format!("[\"file://{proj_str}\"]"),
+        ),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+        (
+            "uuid-work",
+            "Work Session",
+            format!("In {work_str}"),
+            format!("[\"file://{work_str}\"]"),
+        ),
+    )
+    .unwrap();
+
+    // FTS rows with identical `project = 'same-name-project'` (including one legacy/no-id row
+    // differentiated only by `workspace` URI!).
+    conn.execute(
+        "INSERT INTO conversations_fts (conversation_id, workspace, project, user_body, agent_body) VALUES (?1, ?2, ?3, ?4, ?5)",
+        ("uuid-proj", format!("file://{proj_str}"), "same-name-project", "hello", "world"),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversations_fts (conversation_id, workspace, project, user_body, agent_body) VALUES (?1, ?2, ?3, ?4, ?5)",
+        ("uuid-work", format!("file://{work_str}"), "same-name-project", "keep", "me"),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO conversations_fts (conversation_id, workspace, project, user_body, agent_body) VALUES (?1, ?2, ?3, ?4, ?5)",
+        ("", format!("file://{work_str}"), "same-name-project", "orphan work fts", "keep"),
+    )
+    .unwrap();
+    drop(conn);
+
+    // Hub protobuf cache with both entries
+    let hub_proto = agy.join("agyhub_summaries_proto.pb");
+    let mut pb_bytes = Vec::new();
+    pb_bytes.extend_from_slice(&encode_pb_map_entry(
+        "uuid-proj",
+        format!("\x0a\x10{proj_str}\x12\x04proj").as_bytes(),
+    ));
+    pb_bytes.extend_from_slice(&encode_pb_map_entry(
+        "uuid-work",
+        format!("\x0a\x10{work_str}\x12\x04work").as_bytes(),
+    ));
+    fs::write(&hub_proto, &pb_bytes).unwrap();
+
+    // Both `~/.gemini/config/projects/*.json` have `"name": "same-name-project"`!
+    let cfg_proj = gemini.join("config/projects/id-proj.json");
+    let cfg_work = gemini.join("config/projects/id-work.json");
+    fs::write(
+        &cfg_proj,
+        format!(
+            r#"{{"id":"id-proj","name":"same-name-project","projectResources":{{"resources":[{{"folderUri":"file://{proj_str}"}}]}}}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &cfg_work,
+        format!(
+            r#"{{"id":"id-work","name":"same-name-project","projectResources":{{"resources":[{{"folderUri":"file://{work_str}"}}]}}}}"#
+        ),
+    )
+    .unwrap();
+
+    // Both `workspaceStorage` folders
+    let ws_proj = config.join("Antigravity/User/workspaceStorage/hash-proj");
+    let ws_work = config.join("Antigravity/User/workspaceStorage/hash-work");
+    for (dir, s) in [(&ws_proj, &proj_str), (&ws_work, &work_str)] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("workspace.json"),
+            format!("{{\"folder\":\"file://{s}\"}}"),
+        )
+        .unwrap();
+    }
+
+    // Logs
+    let install_log = gemini.join("logs/install.log");
+    fs::write(
+        &install_log,
+        format!("agy --add-dir={proj_str}\nagy --add-dir={work_str}\n"),
+    )
+    .unwrap();
+
+    // `GEMINI.md` references ONLY the `/work/same-name-project` path — should NOT trigger a
+    // false advisory warning when purging `/projects/same-name-project`!
+    fs::write(
+        gemini.join("GEMINI.md"),
+        format!("# Global\nWork rules for {work_str}\n"),
+    )
+    .unwrap();
+
+    let run_cmd = || {
+        let mut c = Command::cargo_bin("agy-purge").unwrap();
+        c.env("AGY_PURGE_HOME", &home)
+            .env("AGY_PURGE_GEMINI_DIR", &gemini)
+            .env("AGY_PURGE_CONFIG_DIR", &config)
+            .env("NO_COLOR", "1");
+        c
+    };
+
+    // 1. Bare ambiguous name MUST fail and list both full paths.
+    run_cmd()
+        .args(["--dry-run", "same-name-project"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Ambiguous project name"))
+        .stderr(predicate::str::contains(&proj_str))
+        .stderr(predicate::str::contains(&work_str));
+
+    // 2. Dry-run JSON on `/projects/same-name-project` flags `has_same_name_sibling: true`
+    //    and has zero false `GEMINI.md` warnings.
+    let dry_out = run_cmd()
+        .args(["--dry-run", "--json", &proj_str])
+        .assert()
+        .success();
+    let dry_json: Value = serde_json::from_slice(&dry_out.get_output().stdout).unwrap();
+    assert_eq!(dry_json["plan"]["has_same_name_sibling"], Value::Bool(true));
+    assert!(dry_json["plan"]["advisory_warnings"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // 3. Purge `/projects/same-name-project` and verify `/work/same-name-project` is 100% untouched.
+    run_cmd()
+        .args(["--yes", "--force", &proj_str])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PASS:"));
+
+    assert!(!proj_copy.exists());
+    assert!(work_copy.is_dir());
+    assert!(work_copy.join("file.txt").is_file());
+
+    assert!(!agy.join("brain/uuid-proj").exists());
+    assert!(agy.join("brain/uuid-work").is_dir());
+    assert!(agy.join("annotations/uuid-work.pbtxt").is_file());
+    assert!(agy.join("conversations/uuid-work.pb").is_file());
+
+    let conn = Connection::open(&db_path).unwrap();
+    let sum_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM conversation_summaries", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let fts_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM conversations_fts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sum_count, 1);
+    assert_eq!(fts_count, 2); // Both `uuid-work` and the orphan `/work/` FTS row survived!
+
+    let pb_after = fs::read(&hub_proto).unwrap();
+    assert!(!pb_after
+        .windows(b"uuid-proj".len())
+        .any(|w| w == b"uuid-proj"));
+    assert!(pb_after
+        .windows(b"uuid-work".len())
+        .any(|w| w == b"uuid-work"));
+
+    assert!(!cfg_proj.exists());
+    assert!(cfg_work.is_file());
+
+    assert!(!ws_proj.exists());
+    assert!(ws_work.is_dir());
+
+    let log_after = fs::read_to_string(&install_log).unwrap();
+    assert!(!log_after.contains(&proj_str));
+    assert!(log_after.contains(&work_str));
+}
+
 fn encode_pb_map_entry(uuid: &str, value_payload: &[u8]) -> Vec<u8> {
     fn write_varint(buf: &mut Vec<u8>, mut v: u64) {
         loop {
